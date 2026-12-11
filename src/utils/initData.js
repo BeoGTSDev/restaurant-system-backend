@@ -2,6 +2,7 @@
 const bcrypt = require('bcryptjs');
 const { User, Role, Permission } = require('../models');
 const { PERMISSIONS: PERMISSION_DEFINITIONS, DEFAULT_ROLE_PERMISSIONS } = require('../config/roleAccess');
+const { withRbacTransaction } = require('../services/authorizationTransaction');
 const PERMISSIONS = PERMISSION_DEFINITIONS.map(([name]) => name);
 
 const ROLES = [
@@ -23,10 +24,11 @@ const ROLE_PERMISSIONS = DEFAULT_ROLE_PERMISSIONS;
 // Helper: runs the init data step and returns the value to its caller.
 const initData = async () => {
     try {
+        await withRbacTransaction(async transaction => {
         // create permissions
         const newlyCreatedPermissions = new Set();
         for (const [permName, description] of PERMISSION_DEFINITIONS) {
-            const [permission, created] = await Permission.findOrCreate({ where: { name: permName }, defaults: { description } });
+            const [permission, created] = await Permission.findOrCreate({ where: { name: permName }, defaults: { description }, transaction });
             if (created) newlyCreatedPermissions.add(permission.name);
         }
 
@@ -34,7 +36,7 @@ const initData = async () => {
         const roleMap = {};
         const newlyCreatedRoles = new Set();
         for (const roleName of ROLES) {
-            const [role, created] = await Role.findOrCreate({ where: { name: roleName }, defaults: { label: roleName } });
+            const [role, created] = await Role.findOrCreate({ where: { name: roleName }, defaults: { label: roleName }, transaction });
             roleMap[roleName] = role;
             if (created) newlyCreatedRoles.add(roleName);
         }
@@ -49,12 +51,12 @@ const initData = async () => {
                 ? perms
                 : perms.filter(name => newlyCreatedPermissions.has(name));
             if (!namesToAdd.length) continue;
-            const permRecords = await Permission.findAll({ where: { name: namesToAdd } });
-            await role.addPermissions(permRecords);
+            const permRecords = await Permission.findAll({ where: { name: namesToAdd }, transaction });
+            await role.addPermissions(permRecords, { transaction });
         }
 
         // create admin user if none exists
-        const userCount = await User.count();
+        const userCount = await User.count({ transaction });
         if (userCount === 0) {
             const insecureDevelopmentBootstrap =
                 process.env.NODE_ENV !== 'production'
@@ -77,7 +79,7 @@ const initData = async () => {
                 password: hashedPassword,
                 isActive: true,
                 roleId: adminRole ? adminRole.id : null
-            });
+            }, { transaction });
 
             // If ADMIN_2FA_REQUIRED is set, attempt to generate a TOTP secret for admin
             try {
@@ -87,7 +89,7 @@ const initData = async () => {
                     if (speakeasy) {
                         const secret = speakeasy.generateSecret({ name: 'RMS Admin (' + admin.email + ')' });
                         admin.totpSecret = secret.base32;
-                        await admin.save();
+                        await admin.save({ transaction });
                         console.log('Admin 2FA secret generated. Complete enrolment using an authorised administrative process.');
                     } else {
                         console.log('ADMIN_2FA_REQUIRED is true but speakeasy is not installed; please install speakeasy to enable 2FA.');
@@ -100,9 +102,11 @@ const initData = async () => {
             console.log('Initial administrator account created. Rotate its password before operational use.');
         }
 
+        });
         console.log('Roles and permissions initialized');
     } catch (error) {
         console.error('Error initializing data:', error);
+        throw error;
     }
 };
 

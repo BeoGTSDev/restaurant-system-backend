@@ -61,4 +61,29 @@ describe('authorization middleware', () => {
         }, res, jest.fn());
         expect(res.status).toHaveBeenCalledWith(403);
     });
+
+    test('permission named Admin is not an administrative role', () => {
+        const res = response();
+        const req = { user: { role: 'HR', permissions: ['Admin'] } };
+        authorize('manage_roles')(req, res, jest.fn());
+        expect(res.status).toHaveBeenCalledWith(403);
+        verifyAdmin(req, res, jest.fn());
+        expect(res.status).toHaveBeenCalledWith(403);
+    });
+
+    test('empty resolved permissions deny access without fallback', () => {
+        const res = response();
+        authorize('manage_users')({ user: { role: 'HR', permissions: [] } }, res, jest.fn());
+        expect(res.status).toHaveBeenCalledWith(403);
+    });
+
+    test('missing permission data fails closed', () => {
+        const res = response();
+        authorize('manage_users')({ user: { role: 'HR' } }, res, jest.fn());
+        expect(res.status).toHaveBeenCalledWith(503);
+    });
+
+    test('legacy import delegates to the same authoritative checker', () => {
+        expect(require('../src/middleware/authorize')).toBe(authorize);
+    });
 });

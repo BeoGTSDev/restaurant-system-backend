@@ -4,6 +4,7 @@ const {
     sequelize, BusinessDay, CashMovement, ShiftRecord, Order, Product, Table
 } = require('../models');
 const { getBusinessDate } = require('../utils/productAvailability');
+const { assertNoUnresolvedBilling } = require('../services/tableBillingBoundary');
 
 // HTTP handler: turns input values into parse cash. It reads req data, uses models/services, and sends JSON with res.
 const parseCash = (value, label) => {
@@ -204,14 +205,10 @@ const resetTestEnvironment = async (req, res) => {
     let closedShifts = 0;
 
     await sequelize.transaction(async (transaction) => {
-        const [orderCount] = await Order.update(
-            { status: 'Cancelled' },
-            {
-                where: { status: { [Op.in]: ['Pending', 'Order'] } },
-                transaction
-            }
-        );
-        cancelledOrders = orderCount;
+        // Maintenance is not a cancellation authorization exception. Lock the
+        // existing table set first and refuse unresolved billing before ANY write.
+        await Table.findAll({ order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE });
+        await assertNoUnresolvedBilling(null, transaction);
 
         const [shiftCount] = await ShiftRecord.update(
             {
