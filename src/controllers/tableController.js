@@ -4,49 +4,34 @@ const { Op } = require('sequelize');
 const jwt = require('jsonwebtoken');
 const { generateTableQrCode } = require('../utils/tableQr');
 const { GUEST_LANGUAGES, GUEST_ALLERGIES } = require('../constants/customerPreferences');
+const { assertNoUnresolvedBilling, assertNoPendingPayments } = require('../services/tableBillingBoundary');
 
 // HTTP handler: creates or starts open table. It reads req data, uses models/services, and sends JSON with res.
-const openTable = async (req, res, next) => {
-    const { id } = req.params;
-    const table = await Table.findByPk(id);
-
-    if (!table) {
-        const err = new Error('Table not found');
-        err.status = 404;
-        return next(err);
-    }
-
-    if (table.status !== 'Ready') {
-        const err = new Error('Table is not available');
-        err.status = 400;
-        return next(err);
-    }
-
-    const { guestCount, nationality, specialNote } = req.body || {};
-
-    table.status = 'Escort';
-    if (!table.qrCode) {
-        return next(Object.assign(new Error('This legacy table has no QR code. Generate it once from table settings before opening.'), { status: 409 }));
-    }
-    table.qrSessionActive = true;
-    table.qrSessionVersion = Number(table.qrSessionVersion || 0) + 1;
-    table.qrSessionOpenedAt = new Date();
-    table.billVoucherCode = null;
-    table.billDiscountPercent = 0;
-    table.billDiscountReason = null;
-    table.billDiscountApprovedBy = null;
-    table.guestLanguage = null;
-    table.guestAllergies = [];
-    if (guestCount !== undefined) table.guestCount = String(guestCount);
-    if (nationality) table.nationality = nationality;
-    if (specialNote) table.specialNote = specialNote;
-    await table.save();
-
-    res.status(200).json({ 
-        success: true,
-        message: 'Table opened successfully', 
-        table 
+const openTable = async (req, res) => {
+    const table = await sequelize.transaction(async transaction => {
+        const table = await Table.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        await assertNoUnresolvedBilling([table.id], transaction);
+        if (table.status !== 'Ready') throw Object.assign(new Error('Table is not available'), { status: 400 });
+        if (!table.qrCode) throw Object.assign(new Error('This legacy table has no QR code. Generate it once from table settings before opening.'), { status: 409 });
+        const { guestCount, nationality, specialNote } = req.body || {};
+        table.status = 'Escort';
+        table.qrSessionActive = true;
+        table.qrSessionVersion = Number(table.qrSessionVersion || 0) + 1;
+        table.qrSessionOpenedAt = new Date();
+        table.billVoucherCode = null;
+        table.billDiscountPercent = 0;
+        table.billDiscountReason = null;
+        table.billDiscountApprovedBy = null;
+        table.guestLanguage = null;
+        table.guestAllergies = [];
+        if (guestCount !== undefined) table.guestCount = String(guestCount);
+        if (nationality) table.nationality = nationality;
+        if (specialNote) table.specialNote = specialNote;
+        await table.save({ transaction });
+        return table;
     });
+    res.status(200).json({ success: true, message: 'Table opened successfully', table });
 };
 
 // HTTP handler: creates or starts create customer table session. It reads req data, uses models/services, and sends JSON with res.
@@ -227,24 +212,19 @@ const customerSelfPay = async (req, res, next) => {
 };
 
 // HTTP handler: removes, closes, or resets clean table. It reads req data, uses models/services, and sends JSON with res.
-const cleanTable = async (req, res, next) => {
-    const { id } = req.params;
-    await Table.update({
-        status: 'Ready',
-        guestCount: null,
-        nationality: null,
-        guestLanguage: null,
-        guestAllergies: [],
-        allergyNote: null,
-        specialNote: null,
-        qrSessionActive: false,
-        qrSessionOpenedAt: null,
-        qrSessionVersion: sequelize.literal('"qrSessionVersion" + 1')
-    }, { where: { id } });
-    res.status(200).json({ 
-        success: true,
-        message: 'Table cleaned.' 
+const cleanTable = async (req, res) => {
+    await sequelize.transaction(async transaction => {
+        const table = await Table.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        await assertNoUnresolvedBilling([table.id], transaction);
+        await table.update({
+            status: 'Ready', guestCount: null, nationality: null, guestLanguage: null,
+            guestAllergies: [], allergyNote: null, specialNote: null,
+            qrSessionActive: false, qrSessionOpenedAt: null,
+            qrSessionVersion: Number(table.qrSessionVersion || 0) + 1
+        }, { transaction });
     });
+    res.status(200).json({ success: true, message: 'Table cleaned.' });
 };
 
 // HTTP handler: changes and saves update table. It reads req data, uses models/services, and sends JSON with res.
@@ -304,22 +284,14 @@ const updateTable = async (req, res, next) => {
 };
 
 // HTTP handler: removes, closes, or resets delete table. It reads req data, uses models/services, and sends JSON with res.
-const deleteTable = async (req, res, next) => {
-    const { id } = req.params;
-
-    const table = await Table.findByPk(id);
-    if (!table) {
-        const err = new Error('Table not found');
-        err.status = 404;
-        return next(err);
-    }
-
-    await table.destroy();
-
-    res.status(200).json({ 
-        success: true,
-        message: 'Table deleted successfully' 
+const deleteTable = async (req, res) => {
+    await sequelize.transaction(async transaction => {
+        const table = await Table.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        await assertNoUnresolvedBilling([table.id], transaction);
+        await table.destroy({ transaction });
     });
+    res.status(200).json({ success: true, message: 'Table deleted successfully' });
 };
 
 // HTTP handler: runs the transfer table step. It reads req data, uses models/services, and sends JSON with res.
@@ -335,8 +307,13 @@ const transferTable = async (req, res, next) => {
 
     const transaction = await sequelize.transaction();
     try {
-        const sourceTable = await Table.findByPk(id, { transaction });
-        const targetTable = await Table.findByPk(targetTableId, { transaction });
+        const ids = [Number(id), Number(targetTableId)].sort((a, b) => a - b);
+        if (ids.some(value => !Number.isSafeInteger(value) || value <= 0) || ids[0] === ids[1]) {
+            throw Object.assign(new Error('Source and target must be different valid tables'), { status: 400 });
+        }
+        const tables = await Table.findAll({ where: { id: ids }, order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE });
+        const sourceTable = tables.find(table => table.id === Number(id));
+        const targetTable = tables.find(table => table.id === Number(targetTableId));
 
         if (!sourceTable || !targetTable) {
             await transaction.rollback();
@@ -350,6 +327,12 @@ const transferTable = async (req, res, next) => {
             const err = new Error('Target table is not available');
             err.status = 400;
             return next(err);
+        }
+
+        await assertNoUnresolvedBilling([targetTable.id], transaction);
+        await assertNoPendingPayments([sourceTable.id], transaction);
+        if (['BillCheck', 'CustomerPaid'].includes(sourceTable.status)) {
+            await assertNoUnresolvedBilling([sourceTable.id], transaction);
         }
 
         // Move all active orders to target table

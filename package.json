@@ -5,7 +5,11 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
+    "dev:local": "node scripts/start-local.cjs",
     "test": "jest --runInBand",
+    "test:security": "node tests/userManagement.security.cjs",
+    "test:idempotency": "node tests/idempotencyBoundary.security.cjs",
+    "check:workspace": "node scripts/check-workspace-structure.cjs",
     "test:coverage": "jest --runInBand --coverage",
     "seed": "node src/utils/migrations/seedTestData.js",
     "import:data": "node src/utils/importCsvData.js",

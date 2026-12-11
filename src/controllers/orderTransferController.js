@@ -2,6 +2,26 @@
 const { Order, OrderItem, Table, OrderTransfer, BusinessDay, ShiftRecord, User, sequelize } = require('../models');
 const { Op } = require('sequelize');
 
+// Transfers must not move a bill-locked/settled item into a fresh cancellable
+// parent. Follow cancellation's table -> order lock order and recheck ownership.
+async function lockTransferTargets(ids, transaction, additionalTableIds = []) {
+    const uniqueIds = [...new Set(ids.map(Number))].sort((a, b) => a - b);
+    const discovered = await Order.findAll({ where: { id: uniqueIds }, transaction });
+    if (discovered.length !== uniqueIds.length) throw Object.assign(new Error('Associated orders not found'), { status: 404 });
+    const tableIds = [...new Set([...discovered.map(order => order.tableId), ...additionalTableIds.map(Number)])].sort((a, b) => a - b);
+    const tables = await Table.findAll({ where: { id: tableIds }, order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE });
+    const orders = await Order.findAll({ where: { id: uniqueIds }, order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE });
+    const tableMap = new Map(tables.map(table => [table.id, table]));
+    if (tables.length !== tableIds.length) throw Object.assign(new Error('Table not found'), { status: 404 });
+    if (orders.length !== uniqueIds.length || orders.some(order => !tableMap.has(order.tableId))) {
+        throw Object.assign(new Error('Transfer target changed; refresh and retry'), { status: 409 });
+    }
+    if (tables.some(table => !['Escort', 'Order', 'OrderCheck'].includes(table.status))) {
+        throw Object.assign(new Error('Bill-locked or settled tables cannot have items transferred'), { status: 409 });
+    }
+    return new Map(orders.map(order => [order.id, order]));
+}
+
 // HTTP handler: runs the transfer items step. It reads req data, uses models/services, and sends JSON with res.
 const transferItems = async (req, res, next) => {
     const transaction = await sequelize.transaction();
@@ -30,7 +50,7 @@ const transferItems = async (req, res, next) => {
         }
 
         // Fetch original order
-        const originalOrder = await Order.findByPk(orderId, { transaction });
+        const originalOrder = (await lockTransferTargets([orderId], transaction, [targetTableId])).get(Number(orderId));
         if (!originalOrder) {
             await transaction.rollback();
             const err = new Error('Original order not found');
@@ -39,6 +59,9 @@ const transferItems = async (req, res, next) => {
         }
 
         // Fetch target table
+        if (!['Pending', 'Order'].includes(originalOrder.status)) {
+            throw Object.assign(new Error('Settled or inactive orders cannot be transferred'), { status: 409 });
+        }
         const targetTable = await Table.findByPk(targetTableId, { transaction });
         if (!targetTable) {
             await transaction.rollback();
@@ -249,14 +272,20 @@ const reverseTransfer = async (req, res, next) => {
         }
 
         // Get original and new orders
-        const originalOrder = await Order.findByPk(transfer.originalOrderId, { transaction });
-        const newOrder = await Order.findByPk(transfer.newOrderId, { transaction });
+        const lockedOrders = await lockTransferTargets([transfer.originalOrderId, transfer.newOrderId], transaction);
+        const originalOrder = lockedOrders.get(Number(transfer.originalOrderId));
+        const newOrder = lockedOrders.get(Number(transfer.newOrderId));
 
         if (!originalOrder || !newOrder) {
             await transaction.rollback();
             const err = new Error('Associated orders not found');
             err.status = 404;
             return next(err);
+        }
+
+        if (!['Pending', 'Order', 'Cancelled'].includes(originalOrder.status)
+            || !['Pending', 'Order'].includes(newOrder.status)) {
+            throw Object.assign(new Error('Settled orders cannot have transfers reversed'), { status: 409 });
         }
 
         // Move items back to original order

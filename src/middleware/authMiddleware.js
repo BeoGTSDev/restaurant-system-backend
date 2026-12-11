@@ -1,7 +1,11 @@
 // Middleware: checks or prepares a request before its controller runs.
 // Change a staff token into a current active user before a protected controller runs.
 const jwt = require('jsonwebtoken');
-const { User, Role, Permission } = require('../models');
+const { User } = require('../models');
+const { permissionsResolved, hasPermission } = require('../utils/accessPolicy');
+const createAuthContext = require('../utils/authContext');
+const { prepareAuthContext, bindAuthContext } = require('../utils/authContextBinding');
+const { validateSessionClaims } = require('../utils/impersonationSession');
 
 // Support both 'auth-token' and 'Authorization: Bearer <token>' formats
 // Request check: runs the extract token step. It calls next() only when the request may continue.
@@ -16,12 +20,31 @@ const extractToken = (req) => {
 
 // Request check: checks verify token and returns a safe yes/no result. It calls next() only when the request may continue.
 const verifyToken = async (req, res, next) => {
+    try {
+        prepareAuthContext(req);
+    } catch {
+        return res.status(503).json({ message: 'Authorization data unavailable' });
+    }
     const token = extractToken(req);
     if (!token) return res.status(401).json({ message: 'Access Denied: No Token Provided' });
 
+    let payload;
     try {
-        const payload = jwt.verify(token, process.env.JWT_SECRET);
+        payload = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (error) {
+        const expired = error?.name === 'TokenExpiredError';
+        return res.status(401).json({
+            message: expired ? 'Session expired. Please log in again.' : 'Invalid authentication token.'
+        });
+    }
 
+    try {
+        validateSessionClaims(payload);
+    } catch {
+        return res.status(401).json({ message: 'Invalid impersonation session' });
+    }
+
+    try {
         // load fresh user with role + permissions
         const user = await User.findByPk(payload.id, {
             include: [{ association: 'role', include: [{ association: 'Permissions' }] }]
@@ -32,8 +55,47 @@ const verifyToken = async (req, res, next) => {
             return res.status(403).json({ message: 'Account is disabled' });
         }
 
-        const permissions = (user.role && user.role.Permissions) ? user.role.Permissions.map(p => p.name) : [];
+        if (user.role === undefined || (user.roleId != null && !user.role)
+            || (user.role && !Array.isArray(user.role.Permissions))) {
+            return res.status(503).json({ message: 'Authorization data unavailable' });
+        }
+        const permissions = user.role ? user.role.Permissions.map(p => p?.name) : [];
+        if (!permissionsResolved({ permissions })) {
+            return res.status(503).json({ message: 'Authorization data unavailable' });
+        }
 
+        let authContext;
+        try {
+            authContext = createAuthContext(payload, user.id);
+        } catch (error) {
+            if (error.status === 401) return res.status(401).json({ message: 'Invalid authentication identity claims' });
+            throw error;
+        }
+        if (authContext.isImpersonated) {
+            if (user.role?.name === 'Admin') {
+                return res.status(403).json({ message: 'Impersonation session is no longer eligible' });
+            }
+            const originalActor = await User.findByPk(authContext.originalActorId, {
+                include: [{ association: 'role' }]
+            });
+            if (!originalActor || !originalActor.isActive) {
+                return res.status(403).json({ message: 'Impersonation session is no longer eligible' });
+            }
+            if (originalActor.role === undefined || (originalActor.roleId != null && !originalActor.role)) {
+                return res.status(503).json({ message: 'Authorization data unavailable' });
+            }
+            if (originalActor.role?.name !== 'Admin') {
+                return res.status(403).json({ message: 'Impersonation session is no longer eligible' });
+            }
+            // Database resolution can span the expiry boundary. Do not publish
+            // an already expired impersonation context after those awaits.
+            try {
+                validateSessionClaims(payload);
+            } catch {
+                return res.status(401).json({ message: 'Invalid impersonation session' });
+            }
+        }
+        bindAuthContext(req, authContext);
         req.user = {
             id: user.id,
             fullName: user.fullName,
@@ -41,13 +103,9 @@ const verifyToken = async (req, res, next) => {
             role: user.role ? user.role.name : null,
             permissions,
         };
-
         next();
     } catch (error) {
-        const expired = error?.name === 'TokenExpiredError';
-        res.status(401).json({
-            message: expired ? 'Session expired. Please log in again.' : 'Invalid authentication token.'
-        });
+        res.status(503).json({ message: 'Authorization data unavailable' });
     }
 };
 
@@ -63,13 +121,22 @@ const authorize = (required) => {
     return (req, res, next) => {
         if (!req.user) return res.status(401).json({ message: 'Unauthorized' });
 
-        if (req.user.role === 'Admin') return next(); // Admin bypass
+        if (!permissionsResolved(req.user)) {
+            return res.status(503).json({ message: 'Authorization data unavailable' });
+        }
 
         const requiredList = Array.isArray(required) ? required : [required];
-        const has = requiredList.some(r => req.user.permissions.includes(r));
+        const has = requiredList.some(permission => hasPermission(req.user, permission));
         if (!has) return res.status(403).json({ message: 'Forbidden: insufficient permissions' });
         next();
     };
 };
 
-module.exports = { extractToken, verifyToken, verifyAdmin, authorize };
+const rejectNestedImpersonation = (req, res, next) => {
+    if (req.authContext?.isImpersonated) {
+        return res.status(403).json({ message: 'Nested impersonation is not allowed' });
+    }
+    return next();
+};
+
+module.exports = { extractToken, verifyToken, verifyAdmin, authorize, rejectNestedImpersonation };

@@ -5,9 +5,10 @@ const { transferItems, getTransferHistory, reverseTransfer } = require('../contr
 const { getAllTransfers } = require('../controllers/orderTransferController');
 const { verifyToken } = require('../middleware/authMiddleware');
 const authorize = require('../middleware/authorize');
+const idempotency = require('../middleware/idempotency');
 
 // Transfer items from one order to another table
-router.post('/:orderId/transfer-items', verifyToken, authorize('update_order'), transferItems);
+router.post('/:orderId/transfer-items', verifyToken, authorize('update_order'), idempotency, transferItems);
 
 // Get transfer history for an order
 router.get('/:orderId/transfer-history', verifyToken, authorize('view_orders'), getTransferHistory);

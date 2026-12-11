@@ -536,6 +536,12 @@ const updateOrderItemStatus = async (req, res, next) => {
     const { itemId } = req.params;
     const { status, note } = req.body;
     
+    if (status === 'Cancelled') {
+        const { notifications } = await require('../services/cancellationService').cancelItems(req, [itemId]);
+        const payload = notifications[0];
+        req.io.emit('order_item_updated', payload);
+        return res.status(200).json({ success: true, message: 'Status updated', data: payload });
+    }
     const validStatus = ['Pending', 'Fired', 'Cooking', 'Ready', 'Pickup', 'Served', 'Cancelled', 'Remake', 'Fail'];
     if (!validStatus.includes(status)) {
         const err = new Error('Invalid status');
@@ -560,9 +566,20 @@ const updateOrderItemStatus = async (req, res, next) => {
         return next(err);
     }
 
+    if (orderItem.status === 'Cancelled') {
+        return next(Object.assign(new Error('Cancelled items cannot be reopened through status updates'), { status: 409 }));
+    }
+    if (orderItem.status === 'Served' && !['Served', 'Remake'].includes(status)) {
+        return next(Object.assign(new Error('Served items cannot return to an unserved state'), { status: 409 }));
+    }
+    // A request that read the item before cancellation must not resurrect it
+    // after cancellation commits. Keep the comparison in the UPDATE itself.
+    const servedAt = orderItem.servedAt || (orderItem.status === 'Served' || orderItem.previousStatus === 'Served' ? orderItem.updatedAt || new Date() : status === 'Served' ? new Date() : null);
+    const [changed] = await OrderItem.update({ status, ...(note ? { note } : {}), ...(servedAt ? { servedAt } : {}) }, {
+        where: { id: orderItem.id, status: orderItem.status }
+    });
+    if (changed !== 1) return next(Object.assign(new Error('Item state changed; refresh and retry'), { status: 409 }));
     orderItem.status = status;
-    if (note) orderItem.note = note;
-    await orderItem.save();
 
     const payload = {
         orderId: orderItem.orderId,
@@ -585,69 +602,11 @@ const updateOrderItemStatus = async (req, res, next) => {
 };
 
 // HTTP handler: removes, closes, or resets cancel order item. It reads req data, uses models/services, and sends JSON with res.
-const cancelOrderItem = async (req, res, next) => {
-    const { itemId } = req.params;
-    const { approvedBy, reason } = req.body;
-    if (!approvedBy || !String(reason || '').trim()) {
-        const err = new Error('Supervisor approval and cancellation reason are required');
-        err.status = 400;
-        return next(err);
-    }
-    let cancelledItem;
-    await sequelize.transaction(async transaction => {
-        cancelledItem = await OrderItem.findByPk(itemId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-        });
-        if (!cancelledItem || cancelledItem.status === 'Cancelled') {
-            const err = new Error('Order item is missing or already cancelled');
-            err.status = 409;
-            throw err;
-        }
-        // Lock the associated product separately. PostgreSQL cannot apply a
-        // blanket FOR UPDATE to the nullable side of Sequelize's LEFT JOIN.
-        const product = await Product.findByPk(cancelledItem.productId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-        });
-        cancelledItem.status = 'Cancelled';
-        cancelledItem.cancelledBy = req.user.id;
-        cancelledItem.cancellationApprovedBy = approvedBy;
-        cancelledItem.cancellationReason = String(reason).trim();
-        cancelledItem.cancelledAt = new Date();
-        await cancelledItem.save({ transaction });
-        const order = await Order.findByPk(cancelledItem.orderId, { transaction, lock: transaction.LOCK.UPDATE });
-        order.totalPrice = Math.max(0, Number(order.totalPrice) - Number(cancelledItem.price) * cancelledItem.quantity);
-        await order.save({ transaction });
-        if (product?.remainingQty != null) {
-            product.remainingQty = Number(product.remainingQty) + Number(cancelledItem.quantity);
-            product.status = 'In Stock';
-            await product.save({ transaction });
-        }
-        const recipe = await ProductIngredient.findAll({ where: { productId: cancelledItem.productId }, transaction });
-        for (const component of recipe) {
-            const ingredient = await Ingredient.findByPk(component.ingredientId, {
-                transaction,
-                lock: transaction.LOCK.UPDATE
-            });
-            const restored = Number(component.quantityPerServing) * cancelledItem.quantity;
-            const before = Number(ingredient.quantity);
-            ingredient.quantity = before + restored;
-            await ingredient.save({ transaction });
-            await InventoryMovement.create({
-                ingredientId: ingredient.id,
-                type: 'in',
-                quantity: restored,
-                beforeQuantity: before,
-                afterQuantity: ingredient.quantity,
-                reason: `Cancelled item: ${product?.displayName || product?.name || `Product ${cancelledItem.productId}`}`,
-                performedBy: req.user.id,
-                businessDayId: order.businessDayId || null
-            }, { transaction });
-        }
-    });
-    req.io.emit('order_item_updated', { itemId: cancelledItem.id, status: 'Cancelled', tableRefresh: true });
-    res.status(200).json({ success: true, message: 'Order item cancelled', data: cancelledItem });
+const cancelOrderItem = async (req, res) => {
+    const { items } = await require('../services/cancellationService').cancelItems(req, [req.params.itemId]);
+    const item = items[0];
+    req.io.emit('order_item_updated', { itemId: item.id, status: 'Cancelled', tableRefresh: true });
+    res.status(200).json({ success: true, message: 'Order item cancelled', data: item });
 };
 
 module.exports = {

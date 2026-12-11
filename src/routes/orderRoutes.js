@@ -15,8 +15,10 @@ const { verifyToken } = require('../middleware/authMiddleware');
 const authorize = require('../middleware/authorize');
 const { requireOpenBusinessDay } = require('../middleware/businessDayMiddleware');
 const verifyCustomerTableSession = require('../middleware/customerTableSession');
+const idempotency = require('../middleware/idempotency');
+const { cancellationGuard, forStatus } = require('../middleware/cancellationGuard');
 
-router.post('/create', verifyToken, authorize('create_order'), requireOpenBusinessDay, createOrder);
+router.post('/create', verifyToken, authorize('create_order'), requireOpenBusinessDay, idempotency, createOrder);
 
 // QR/customer menu: the controller still validates that the table exists and
 // has been opened by staff before accepting an order.
@@ -26,11 +28,11 @@ router.get('/customer/table/:tableId', verifyCustomerTableSession, getCustomerOr
 router.get('/', verifyToken, authorize('view_orders'), getAllOrders);
 
 router.get('/table/:tableId/bill', verifyToken, authorize('view_orders'), checkBillByTable);
-router.post('/table/:tableId/bill-adjustments', verifyToken, authorize('view_orders'), setBillAdjustments);
+router.post('/table/:tableId/bill-adjustments', verifyToken, authorize('view_orders'), idempotency, setBillAdjustments);
 
-router.put('/table/:tableId/pay', verifyToken, authorize('cashout'), payBillByTable);
+router.put('/table/:tableId/pay', verifyToken, authorize('cashout'), idempotency, payBillByTable);
 
-router.put('/items/:itemId/status', verifyToken, authorize(['update_order_status', 'work_kitchen_station']), updateOrderItemStatus);
-router.post('/items/:itemId/cancel', verifyToken, authorize(['create_order', 'update_order']), cancelOrderItem);
+router.put('/items/:itemId/status', verifyToken, authorize(['update_order_status', 'work_kitchen_station']), forStatus, idempotency, updateOrderItemStatus);
+router.post('/items/:itemId/cancel', verifyToken, authorize(['create_order', 'update_order']), cancellationGuard, idempotency, cancelOrderItem);
 
 module.exports = router;
