@@ -118,6 +118,25 @@ test('valid open-order item transfer retains the existing success contract', asy
     expect(req.io.emit).toHaveBeenCalled();
 });
 
+test('moving the last live item closes a source order that holds only cancelled items', async () => {
+    models.Table.findByPk.mockResolvedValue(tables[1]);
+    models.OrderItem.findAll.mockResolvedValueOnce([{ id: 3, price: 100, quantity: 1, productId: 2, status: 'Pending' }])
+        .mockResolvedValueOnce([{ id: 4, price: 100, quantity: 1, status: 'Cancelled' }]);
+    models.Order.create.mockResolvedValue({ id: 11 });
+    models.OrderItem.update.mockResolvedValue([1]);
+    models.OrderTransfer.create.mockResolvedValue({ id: 5 });
+    await transferItems(req, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(original.update).toHaveBeenCalledWith({ totalPrice: 0 }, { transaction: tx });
+    expect(original.update).toHaveBeenCalledWith({ status: 'Cancelled' }, { transaction: tx });
+});
+test('cancelled items cannot be transferred', async () => {
+    models.Table.findByPk.mockResolvedValue(tables[1]);
+    models.OrderItem.findAll.mockResolvedValueOnce([{ id: 3, price: 100, quantity: 1, status: 'Cancelled' }]);
+    await transferItems(req, res, next);
+    expectNoWrites();
+});
+
 test('reversing an unsettled transfer can reopen its empty cancelled bookkeeping order', async () => {
     original.status = 'Cancelled';
     original.update.mockImplementation(async values => Object.assign(original, values));

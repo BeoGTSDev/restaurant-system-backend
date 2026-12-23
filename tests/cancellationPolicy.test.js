@@ -239,17 +239,19 @@ test('repeated cancellation cannot repeat accounting side effects', async () => 
     expect(state.writes).toHaveLength(1);
 });
 
-test('last-item cancellation fails closed before any write pending A1 history compatibility', async () => {
+test('cancelling the last live item closes the order at a zero total', async () => {
     state.items.delete(30);
-    await denied(request(), [3], 409);
-    expect(state.events).not.toContain('save');
-    expect(models.KitchenEvent.create).not.toHaveBeenCalled();
+    state.orders.get(10).totalPrice = 200;
+    await cancelItems(request(), [3]);
+    expect(state.items.get(3).status).toBe('Cancelled');
+    expect(state.orders.get(10)).toMatchObject({ status: 'Cancelled', totalPrice: 0 });
 });
 
-test('cancelling every remaining item in a batch cannot create an active empty order', async () => {
-    await denied(request(), [3, 30], 409);
-    expect(state.events).not.toContain('save');
-    expect(models.KitchenEvent.create).not.toHaveBeenCalled();
+test('cancelling every remaining item closes the order instead of leaving it active and empty', async () => {
+    await cancelItems(request(), [3, 30]);
+    expect([state.items.get(3).status, state.items.get(30).status]).toEqual(['Cancelled', 'Cancelled']);
+    expect(state.orders.get(10).status).toBe('Cancelled');
+    expect(models.KitchenEvent.create).toHaveBeenCalledTimes(2);
 });
 test('credentials are absent from denial error and console output', async () => {
     const info = jest.spyOn(console, 'info').mockImplementation(() => {});

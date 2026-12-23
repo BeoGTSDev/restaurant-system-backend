@@ -8,6 +8,12 @@ const deny = message => { throw Object.assign(new Error(message), { status: 409 
 // rule. Unknown order states and inconsistent cancelled parents fail closed.
 async function assertNoPendingPayments(tableIds, transaction) {
     const where = { status: 'Pending', ...(tableIds ? { tableId: tableIds } : {}) };
+    // The webhook already refuses to settle a request after expiresAt, so an
+    // out-of-date QR must not keep holding the table.
+    await PaymentTransaction.update(
+        { status: 'Expired', failureReason: 'Payment request expired' },
+        { where: { ...where, expiresAt: { [Op.lt]: new Date() } }, transaction }
+    );
     if (await PaymentTransaction.count({ where, transaction })) {
         deny('Pending payment requests must be resolved before resetting table state');
     }
@@ -28,4 +34,19 @@ async function assertNoUnresolvedBilling(tableIds, transaction) {
     await assertNoPendingPayments(tableIds, transaction);
 }
 
-module.exports = { assertNoUnresolvedBilling, assertNoPendingPayments };
+// Close open orders that hold only cancelled items. Orders with a live item, or
+// with no items at all, are left for assertNoUnresolvedBilling to refuse.
+async function closeFullyCancelledOrders(tableIds, transaction) {
+    const orders = await Order.findAll({
+        where: { tableId: tableIds, status: { [Op.in]: ['Pending', 'Order'] } },
+        order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE
+    });
+    for (const order of orders) {
+        const total = await OrderItem.count({ where: { orderId: order.id }, transaction });
+        if (!total) continue;
+        const live = await OrderItem.count({ where: { orderId: order.id, status: { [Op.ne]: 'Cancelled' } }, transaction });
+        if (!live) await Order.update({ status: 'Cancelled', totalPrice: 0 }, { where: { id: order.id }, transaction });
+    }
+}
+
+module.exports = { assertNoUnresolvedBilling, assertNoPendingPayments, closeFullyCancelledOrders };

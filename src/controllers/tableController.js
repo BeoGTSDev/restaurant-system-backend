@@ -4,7 +4,7 @@ const { Op } = require('sequelize');
 const jwt = require('jsonwebtoken');
 const { generateTableQrCode } = require('../utils/tableQr');
 const { GUEST_LANGUAGES, GUEST_ALLERGIES } = require('../constants/customerPreferences');
-const { assertNoUnresolvedBilling, assertNoPendingPayments } = require('../services/tableBillingBoundary');
+const { assertNoUnresolvedBilling, assertNoPendingPayments, closeFullyCancelledOrders } = require('../services/tableBillingBoundary');
 
 // HTTP handler: creates or starts open table. It reads req data, uses models/services, and sends JSON with res.
 const openTable = async (req, res) => {
@@ -216,6 +216,7 @@ const cleanTable = async (req, res) => {
     await sequelize.transaction(async transaction => {
         const table = await Table.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        await closeFullyCancelledOrders([table.id], transaction);
         await assertNoUnresolvedBilling([table.id], transaction);
         await table.update({
             status: 'Ready', guestCount: null, nationality: null, guestLanguage: null,

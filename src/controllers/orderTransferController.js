@@ -85,6 +85,10 @@ const transferItems = async (req, res, next) => {
             transaction
         });
 
+        if (itemsToTransfer.some(item => item.status === 'Cancelled')) {
+            throw Object.assign(new Error('Cancelled items cannot be transferred'), { status: 409 });
+        }
+
         if (itemsToTransfer.length !== orderItemIds.length) {
             await transaction.rollback();
             const err = new Error('Some order items not found or do not belong to this order');
@@ -120,11 +124,11 @@ const transferItems = async (req, res, next) => {
             }
         );
 
-        // Recalculate original order total
-        const remainingItems = await OrderItem.findAll({
+        // Recalculate original order total from the items that still have to be paid
+        const remainingItems = (await OrderItem.findAll({
             where: { orderId: orderId },
             transaction
-        });
+        })).filter(item => item.status !== 'Cancelled');
 
         const newOriginalTotal = remainingItems.reduce((sum, item) => 
             sum + (parseFloat(item.price) * item.quantity), 0
@@ -135,7 +139,7 @@ const transferItems = async (req, res, next) => {
             { transaction }
         );
 
-        // If original order has no items left, mark as cancelled
+        // If original order has no live items left, mark as cancelled
         if (remainingItems.length === 0) {
             await originalOrder.update(
                 { status: 'Cancelled' },
@@ -298,10 +302,11 @@ const reverseTransfer = async (req, res, next) => {
         );
 
         // Recalculate totals
-        const allOriginalItems = await OrderItem.findAll({
+        const allOriginalItems = (await OrderItem.findAll({
             where: { orderId: transfer.originalOrderId },
             transaction
-        });
+        })).filter(item => item.status !== 'Cancelled');
+        const originalStatus = allOriginalItems.length ? 'Pending' : 'Cancelled';
 
         const newOriginalTotal = allOriginalItems.reduce((sum, item) => 
             sum + (parseFloat(item.price) * item.quantity), 0
@@ -310,7 +315,7 @@ const reverseTransfer = async (req, res, next) => {
         await originalOrder.update(
             { 
                 totalPrice: newOriginalTotal,
-                status: 'Pending'
+                status: originalStatus
             },
             { transaction }
         );
@@ -349,7 +354,7 @@ const reverseTransfer = async (req, res, next) => {
                 id: originalOrder.id,
                 tableId: originalOrder.tableId,
                 totalPrice: newOriginalTotal,
-                status: 'Pending'
+                status: originalStatus
             }
         });
 
