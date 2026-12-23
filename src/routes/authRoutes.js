@@ -4,11 +4,12 @@ const express = require('express');
 const router = express.Router();
 const { login, staffLogin, authorizeSupervisorAction } = require('../controllers/authControllers');
 const { authLimiter } = require('../middleware/rateLimitMiddleware');
-const { validateLogin, validateStaffLogin } = require('../middleware/validation');
+const { verifyToken } = require('../middleware/authMiddleware');
+const { validateLogin, validateStaffLogin, validateSupervisorCode } = require('../middleware/validation');
 
 router.post('/login', authLimiter, ...validateLogin, login);
 
 router.post('/staff-login', authLimiter, ...validateStaffLogin, staffLogin);
-router.post('/authorize-supervisor', authLimiter, authorizeSupervisorAction);
+router.post('/authorize-supervisor', verifyToken, authLimiter, ...validateSupervisorCode, authorizeSupervisorAction);
 
 module.exports = router;

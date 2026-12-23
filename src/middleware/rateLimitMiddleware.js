@@ -33,16 +33,33 @@ const apiLimiter = rateLimit({
     legacyHeaders: false, // Disable the `X-RateLimit-*` headers
 });
 
-// Strict rate limiter for login/register (5 attempts per 15 minutes)
-const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 5, // Limit each IP to 5 requests per windowMs
-    message: 'Too many login attempts, please try again after 15 minutes.',
-    skipSuccessfulRequests: true, // Don't count successful requests
-    keyGenerator: (req, res) => {
-        // Use email as additional identifier to prevent bypass
-        return req.body?.email ? `${req.ip}-${req.body.email}` : req.ip;
-    }
+// Failed logins and staff-code checks. Each account gets 5 failures, and each address
+// gets a wider cap so trying many accounts is stopped without locking out a whole
+// restaurant after one person mistypes a PIN.
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const ACCOUNT_FAILURES = 5;
+const ADDRESS_FAILURES = 30;
+
+// Use the route pattern, not req.path: Express also matches /Staff-Login and
+// /staff-login/, and each spelling would otherwise get its own failure count.
+const routeOf = req => req.route.path;
+
+// Only the field that the route really uses counts, so unrelated body fields cannot
+// create a fresh bucket.
+const accountOf = req => {
+    const value = routeOf(req) === '/login' ? req.body?.email : req.body?.staffCode;
+    return String(value ?? '').trim().toLowerCase().slice(0, 254);
+};
+const authFailureLimiter = (max, keyGenerator) => rateLimit({
+    windowMs: AUTH_WINDOW_MS,
+    max,
+    message: { success: false, message: 'Too many failed attempts, please try again after 15 minutes.' },
+    skipSuccessfulRequests: true,
+    keyGenerator
 });
+const authLimiter = [
+    authFailureLimiter(ADDRESS_FAILURES, req => `${req.ip}:${routeOf(req)}`),
+    authFailureLimiter(ACCOUNT_FAILURES, req => `${req.ip}:${routeOf(req)}:${accountOf(req)}`)
+];
 
 module.exports = { apiLimiter, authLimiter };

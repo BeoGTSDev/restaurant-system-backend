@@ -7,8 +7,13 @@ const loginValidators = [
     body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters')
 ];
 
+// A list of codes would match any of them in the database lookup, so accept text only.
+const staffCodeValidator = body('staffCode').trim()
+    .custom(value => typeof value === 'string').withMessage('Staff code must be text')
+    .notEmpty().withMessage('Staff code is required');
+
 const staffLoginValidators = [
-    body('staffCode').trim().notEmpty().withMessage('Staff code is required'),
+    staffCodeValidator,
     body('pin')
         .trim()
         .isLength({ min: 4, max: 4 })
@@ -66,6 +71,7 @@ const closeShiftValidators = [
 // Export as flat arrays for easy spread in routes
 const validateLogin = [...loginValidators, checkValidation];
 const validateStaffLogin = [...staffLoginValidators, checkValidation];
+const validateSupervisorCode = [staffCodeValidator, checkValidation];
 const validateRegister = [...registerValidators, checkValidation];
 const validateMoneyAmount = [...moneyAmountValidators, checkValidation];
 const validateOpenShift = [...openShiftValidators, checkValidation];
@@ -74,6 +80,7 @@ const validateCloseShift = [...closeShiftValidators, checkValidation];
 module.exports = {
     validateLogin,
     validateStaffLogin,
+    validateSupervisorCode,
     validateRegister,
     validateMoneyAmount,
     validateOpenShift,

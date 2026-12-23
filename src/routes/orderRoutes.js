@@ -8,6 +8,7 @@ const {
     payBillByTable,
     checkBillByTable,
     setBillAdjustments,
+    unlockBillByTable,
     updateOrderItemStatus,
     cancelOrderItem
 } = require('../controllers/orderController');
@@ -29,6 +30,7 @@ router.get('/', verifyToken, authorize('view_orders'), getAllOrders);
 
 router.get('/table/:tableId/bill', verifyToken, authorize('view_orders'), checkBillByTable);
 router.post('/table/:tableId/bill-adjustments', verifyToken, authorize('view_orders'), idempotency, setBillAdjustments);
+router.post('/table/:tableId/bill-unlock', verifyToken, authorize(['create_order', 'update_order', 'cashout']), idempotency, unlockBillByTable);
 
 router.put('/table/:tableId/pay', verifyToken, authorize('cashout'), idempotency, payBillByTable);
 

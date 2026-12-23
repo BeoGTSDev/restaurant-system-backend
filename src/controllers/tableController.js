@@ -350,6 +350,10 @@ const transferTable = async (req, res, next) => {
         targetTable.guestAllergies = sourceTable.guestAllergies;
         targetTable.allergyNote = sourceTable.allergyNote;
         targetTable.specialNote = sourceTable.specialNote;
+        targetTable.billVoucherCode = sourceTable.billVoucherCode;
+        targetTable.billDiscountPercent = sourceTable.billDiscountPercent;
+        targetTable.billDiscountReason = sourceTable.billDiscountReason;
+        targetTable.billDiscountApprovedBy = sourceTable.billDiscountApprovedBy;
         targetTable.qrSessionActive = true;
         targetTable.qrSessionVersion = Number(targetTable.qrSessionVersion || 0) + 1;
         targetTable.qrSessionOpenedAt = new Date();
@@ -363,6 +367,10 @@ const transferTable = async (req, res, next) => {
         sourceTable.guestAllergies = [];
         sourceTable.allergyNote = null;
         sourceTable.specialNote = null;
+        sourceTable.billVoucherCode = null;
+        sourceTable.billDiscountPercent = 0;
+        sourceTable.billDiscountReason = null;
+        sourceTable.billDiscountApprovedBy = null;
         sourceTable.qrSessionActive = false;
         sourceTable.qrSessionVersion = Number(sourceTable.qrSessionVersion || 0) + 1;
         sourceTable.qrSessionOpenedAt = null;

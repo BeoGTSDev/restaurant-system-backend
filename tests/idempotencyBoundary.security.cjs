@@ -31,7 +31,7 @@ function fixture() {
     }
     const express = () => router();
     express.Router = router;
-    express.json = express.urlencoded = () => pass;
+    express.json = express.urlencoded = express.static = () => pass;
     class UniqueConstraintError extends Error {}
     const models = {
         User: { findByPk: async (id, options) => {
@@ -99,7 +99,7 @@ function fixture() {
             if (relative === 'src/config/validateEnv' || relative === 'src/config/swagger') return () => {};
             if (relative === 'src/middleware/requestLogger') return pass;
             if (relative === 'src/middleware/rateLimitMiddleware') return { apiLimiter: pass, authLimiter: pass };
-            if (relative === 'src/middleware/validation') return { validateLogin: [], validateRegister: [], validateStaffLogin: [] };
+            if (relative === 'src/middleware/validation') return { validateLogin: [], validateRegister: [], validateStaffLogin: [], validateSupervisorCode: [] };
             if (relative === 'src/middleware/customerTableSession') return pass;
             if (relative === 'src/utils/permCache') return { get: () => {
                 state.cacheReads++;
@@ -182,7 +182,7 @@ const ORDER = '/api/orders/create';
 const PAY = '/api/orders/table/7/pay';
 const callCount = (f, action) => [...f.calls].filter(([name]) => name.endsWith(`:${action}`)).reduce((n, [, count]) => n + count, 0);
 
-test('server has no global idempotency; ten guarded definitions plus one transfer alias register it', () => {
+test('server has no global idempotency; eleven guarded definitions plus one transfer alias register it', () => {
     const f = fixture();
     let count = 0;
     for (const layer of f.app.stack) {
@@ -197,7 +197,7 @@ test('server has no global idempotency; ten guarded definitions plus one transfe
             }
         }
     }
-    assert.equal(count, 11);
+    assert.equal(count, 12);
 });
 
 test('unauthenticated/invalid/disabled/unauthorized requests never query the cache', async () => {
