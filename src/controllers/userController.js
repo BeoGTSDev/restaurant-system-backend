@@ -2,6 +2,7 @@
 // backend/src/controllers/userController.js
 const { Op } = require('sequelize');
 const { User, Role, ShiftRecord } = require('../models');
+const { hasStaffHistory } = require('../services/staffHistoryService');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { assertCanAssignRole, assertCanManageUser, validateUserBody } = require('../services/userManagementPolicy');
@@ -287,8 +288,19 @@ const deleteUser = async (req, res, next) => {
   }
 
   assertCanManageUser(req.user, user);
-  await user.destroy({ transaction });
-  res.status(200).json({ success: true, message: 'User deleted' });
+  // Deleting someone who has worked would blank their name on receipts, shifts and logs.
+  const archived = await hasStaffHistory(user.id, transaction);
+  if (archived) {
+    user.isActive = false;
+    await user.save({ transaction });
+  } else await user.destroy({ transaction });
+  res.status(200).json({
+    success: true,
+    archived,
+    message: archived
+      ? 'This person has work history, so the account was deactivated instead of deleted'
+      : 'User deleted'
+  });
 };
 
 module.exports = {

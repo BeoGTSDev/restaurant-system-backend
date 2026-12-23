@@ -43,7 +43,13 @@ function fixture() {
     for (const role of roles.values()) {
         role.setPermissions = async permissions => { writes.push({ operation: 'permissions', roleId: role.id }); role.Permissions = permissions; };
     }
+    // Records that can name a staff member; a test adds one to give someone work history.
+    const history = [];
+    const historyModels = Object.fromEntries(['Order', 'Receipt', 'ShiftRecord', 'PaymentTransaction', 'CashMovement', 'BusinessDay', 'KitchenEvent', 'InventoryMovement', 'OperationalTransfer', 'OrderTransfer', 'Table'].map(name => [name, {
+        count: async ({ where }) => history.filter(row => row.model === name && row.field in where && where[row.field] === row.userId).length,
+    }]));
     const models = {
+        ...historyModels,
         // Unit-only transaction double. Real lock/rollback guarantees are tested
         // independently in tests/qa/concurrency-postgres.cjs.
         sequelize: { transaction: async (_options, work) => work({ fixture: true }), query: async () => [] },
@@ -71,7 +77,7 @@ function fixture() {
             findByPk: async id => roles.get(Number(id)) || null,
             findOne: async () => null,
         },
-        Permission: { findAll: async ({ where }) => where.name.map(name => ({ name })) }, ShiftRecord: {},
+        Permission: { findAll: async ({ where }) => where.name.map(name => ({ name })) },
     };
     const registered = [];
     const router = Object.fromEntries(['get', 'post', 'put', 'patch', 'delete'].map(method => [
@@ -132,7 +138,7 @@ function fixture() {
         catch (error) { res.status(error.status || 500).json({ message: error.message }); }
         return res;
     }
-    return { request, users, roles, writes, cache, models, hashing, jwt: authentication,
+    return { request, history, users, roles, writes, cache, models, hashing, jwt: authentication,
         auth: load(path.join(root, 'src/middleware/authMiddleware.js')),
         legacyAuthorize: load(path.join(root, 'src/middleware/authorize.js')),
         cacheReadCount: () => cacheReads };
@@ -214,6 +220,19 @@ test('ordinary management allows profile/PIN/status/delete within the actor perm
         assert.equal(res.statusCode, 200);
         assert.equal(res.body.success, true);
         assert.equal(f.writes.length, 1);
+    }
+});
+
+test('deleting someone with work history deactivates the account and keeps it', async () => {
+    for (const [model, field] of [['Receipt', 'paidBy'], ['Order', 'createdBy'], ['ShiftRecord', 'cashierId']]) {
+        const f = fixture();
+        f.history.push({ model, field, userId: 5 });
+        const res = await f.request('delete', '/:id', 2, {}, { id: 5 });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.archived, true);
+        assert.equal(f.users.has(5), true);
+        assert.equal(f.writes.some(write => write.operation === 'delete'), false);
+        assert.equal(f.users.get(5).isActive, false);
     }
 });
 

@@ -6,7 +6,7 @@ const { getKitchenTiming } = require('./kitchenWorkflowService');
 const ACTIVE_ITEM_STATUSES = ['Pending', 'Fired', 'Cooking', 'Ready', 'Pickup', 'Remake'];
 const TERMINAL_ITEM_STATUSES = ['Served', 'Cancelled'];
 
-const loadKitchenItems = async (statuses = ACTIVE_ITEM_STATUSES, activeOrdersOnly = true) => {
+const loadKitchenItems = async (statuses = ACTIVE_ITEM_STATUSES, activeOrdersOnly = true, orderIds = null) => {
     // Live kitchen boards are always scoped to the currently open business day.
     // Closing a day therefore removes its tickets from Expected/Station views,
     // while immutable completed snapshots remain available through History.
@@ -16,7 +16,7 @@ const loadKitchenItems = async (statuses = ACTIVE_ITEM_STATUSES, activeOrdersOnl
     if (activeOrdersOnly && !businessDay) return [];
 
     const items = await OrderItem.findAll({
-        where: { status: { [Op.in]: statuses } },
+        where: { status: { [Op.in]: statuses }, ...(orderIds ? { orderId: { [Op.in]: orderIds } } : {}) },
         include: [
             {
                 model: Order,
@@ -115,8 +115,7 @@ const snapshotCompletedOrders = async orderIds => {
     await KitchenBillHistory.destroy({ where: { orderId: { [Op.in]: [...incompleteIds] } } });
     if (!completedIds.length) return;
 
-    const terminalItems = (await loadKitchenItems(TERMINAL_ITEM_STATUSES, false))
-        .filter(item => completedIds.includes(Number(item.orderId)));
+    const terminalItems = await loadKitchenItems(TERMINAL_ITEM_STATUSES, false, completedIds);
     const grouped = terminalItems.reduce((groups, item) => {
         (groups[item.orderId] ||= []).push(item);
         return groups;
@@ -159,5 +158,22 @@ const snapshotCompletedOrders = async orderIds => {
     }
 };
 
+// The kitchen screen polls its history, so load only the newest bills and take
+// snapshots only where one is missing or an open order may have changed.
+const HISTORY_LIMIT = 200;
+const loadCompletedBills = async () => {
+    const candidates = await Order.findAll({
+        attributes: ['id'],
+        where: { [Op.or]: [{ status: { [Op.in]: ['Pending', 'Order'] } }, { '$kitchenHistory.id$': null }] },
+        include: [{ model: KitchenBillHistory, as: 'kitchenHistory', attributes: [], required: false }],
+        order: [['id', 'DESC']],
+        limit: HISTORY_LIMIT,
+        subQuery: false,
+        raw: true
+    });
+    await snapshotCompletedOrders(candidates.map(order => order.id));
+    const records = await KitchenBillHistory.findAll({ order: [['completedAt', 'DESC']], limit: HISTORY_LIMIT });
+    return records.map(record => record.snapshot);
+};
 
-module.exports = { ACTIVE_ITEM_STATUSES, TERMINAL_ITEM_STATUSES, loadKitchenItems, snapshotCompletedOrders };
+module.exports = { ACTIVE_ITEM_STATUSES, TERMINAL_ITEM_STATUSES, loadKitchenItems, snapshotCompletedOrders, loadCompletedBills };

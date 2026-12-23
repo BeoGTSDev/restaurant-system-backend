@@ -87,7 +87,7 @@ op('delete', '/zones/{id}', 'Tables & Zones', 'Delete zone', { permission: 'mana
 op('post', '/orders/create', 'Orders & Billing', 'Create/add staff order items', { permission: 'create_order', body: order, statuses: [201], retry: true });
 op('post', '/orders/customer', 'Customer QR', 'Create customer order items', { security: guest, body: order, statuses: [201], description: 'Requires open business day; tableId must match the current QR session.' });
 op('get', '/orders/customer/table/{tableId}', 'Customer QR', 'Read QR-session table order', { security: guest });
-op('get', '/orders', 'Orders & Billing', 'List orders', { permission: 'view_orders', description: 'Current endpoint is not paginated.' });
+op('get', '/orders', 'Orders & Billing', 'List orders', { permission: 'view_orders', description: 'Active orders plus all orders of the open business day.' });
 op('post', '/orders/table/{tableId}/bill-unlock', 'Orders & Billing', 'Unlock a bill and expire its unpaid QR requests', { permission: 'create_order OR update_order OR cashout', retry: true });
 op('get', '/orders/table/{tableId}/bill', 'Orders & Billing', 'Read table bill', { permission: 'view_orders' });
 op('post', '/orders/table/{tableId}/bill-adjustments', 'Orders & Billing', 'Save voucher/discount adjustments', { permission: 'view_orders; nonzero discount additionally requires approve_bill_discount', body: obj(bill), retry: true });

@@ -1,3 +1,4 @@
+jest.mock('../src/services/staffHistoryService', () => ({ hasStaffHistory: jest.fn(async () => false) }));
 jest.mock('../src/models', () => ({
     User: { findByPk: jest.fn(), findOne: jest.fn() },
     Role: { findByPk: jest.fn(), create: jest.fn() },

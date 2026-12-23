@@ -29,7 +29,6 @@ const createOrder = async (req, res, next) => {
         : null;
 
     await sequelize.transaction(async (transaction) => {
-        await resetExpiredDailyAvailability(Product, transaction);
         table = await Table.findByPk(tableId, {
             transaction,
             lock: transaction.LOCK.UPDATE
@@ -55,6 +54,33 @@ const createOrder = async (req, res, next) => {
             statusChanged = true;
         }
 
+        // Hold the open day until this order is saved, so it cannot be closed in between.
+        // Payment locks in the same order: table first, then business day.
+        const lockedBusinessDay = await BusinessDay.findOne({
+            where: { status: 'open' },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+        });
+        if (!lockedBusinessDay) throw Object.assign(new Error('POS is closed. Start the business day before creating orders.'), { status: 423 });
+        await resetExpiredDailyAvailability(Product, transaction);
+
+        // Lock dishes and ingredients by id. Locking them in cart order made two orders
+        // with the same dishes in a different sequence wait for each other forever.
+        const productIds = [...new Set(items.map(item => Number(item.productId)))].filter(Number.isSafeInteger);
+        const products = new Map((await Product.findAll({
+            where: { id: productIds },
+            order: [['id', 'ASC']],
+            transaction,
+            lock: transaction.LOCK.UPDATE
+        })).map(product => [product.id, product]));
+        const recipes = await ProductIngredient.findAll({ where: { productId: productIds }, transaction });
+        const ingredients = new Map((await Ingredient.findAll({
+            where: { id: [...new Set(recipes.map(component => component.ingredientId))] },
+            order: [['id', 'ASC']],
+            transaction,
+            lock: transaction.LOCK.UPDATE
+        })).map(ingredient => [ingredient.id, ingredient]));
+
         for (const item of items) {
             const quantity = Number(item.quantity);
             if (!Number.isInteger(quantity) || quantity <= 0) {
@@ -62,10 +88,7 @@ const createOrder = async (req, res, next) => {
                 err.status = 400;
                 throw err;
             }
-            const product = await Product.findByPk(item.productId, {
-                transaction,
-                lock: transaction.LOCK.UPDATE
-            });
+            const product = products.get(Number(item.productId));
             if (!product) {
                 const err = new Error(`Product ID ${item.productId} not found`);
                 err.status = 404;
@@ -87,12 +110,8 @@ const createOrder = async (req, res, next) => {
                 if (product.remainingQty === 0) product.status = 'Out of Stock';
                 await product.save({ transaction });
             }
-            const recipe = await ProductIngredient.findAll({ where: { productId: product.id }, transaction });
-            for (const component of recipe) {
-                const ingredient = await Ingredient.findByPk(component.ingredientId, {
-                    transaction,
-                    lock: transaction.LOCK.UPDATE
-                });
+            for (const component of recipes.filter(row => row.productId === product.id)) {
+                const ingredient = ingredients.get(component.ingredientId);
                 const required = Number(component.quantityPerServing) * quantity;
                 const before = Number(ingredient.quantity);
                 if (before < required) {
@@ -110,12 +129,12 @@ const createOrder = async (req, res, next) => {
                     afterQuantity: ingredient.quantity,
                     reason: `Order: ${product.displayName || product.name}`,
                     performedBy: req.user?.id || null,
-                    businessDayId: req.businessDay?.id || null
+                    businessDayId: lockedBusinessDay.id
                 }, { transaction });
             }
             additionalPrice += product.price * quantity;
             orderItemsData.push({
-                productId: item.productId,
+                productId: product.id,
                 quantity,
                 price: product.price,
                 note: item.note || null,
@@ -139,11 +158,6 @@ const createOrder = async (req, res, next) => {
             order.totalPrice += additionalPrice;
             await order.save({ transaction });
         } else {
-            const lockedBusinessDay = await BusinessDay.findByPk(req.businessDay?.id, {
-                transaction,
-                lock: transaction.LOCK.UPDATE
-            });
-            if (!lockedBusinessDay) throw Object.assign(new Error('Open business day not found'), { status: 423 });
             const lastNumber = await Order.max('dayOrderNumber', {
                 where: { businessDayId: lockedBusinessDay.id },
                 transaction
@@ -189,13 +203,23 @@ const createOrder = async (req, res, next) => {
 
 // HTTP handler: loads get all orders data. It reads req data, uses models/services, and sends JSON with res.
 const getAllOrders = async (req, res, next) => {
+    // The POS polls this list every few seconds, so leave out closed days. Their bills
+    // are in the receipt list.
+    const businessDay = await BusinessDay.findOne({ where: { status: 'open' }, attributes: ['id'] });
     const orders = await Order.findAll({
+        where: {
+            [Op.or]: [
+                { status: { [Op.in]: ['Pending', 'Order'] } },
+                ...(businessDay ? [{ businessDayId: businessDay.id }] : [])
+            ]
+        },
         include: [
             { model: Table, as: 'table' },
             { 
                 model: OrderItem, 
                 as: 'items',
-                include: [{ model: Product, as: 'product' }]
+                // The POS needs the category to apply food or alcohol VAT.
+                include: [{ model: Product, as: 'product', include: [{ model: Category, as: 'category' }] }]
             }
         ],
         order: [['createdAt', 'DESC']]

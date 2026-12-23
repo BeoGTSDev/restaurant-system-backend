@@ -1,11 +1,10 @@
 // Controller file: receives request data, applies kitchenController rules, and returns JSON.
 // Kitchen flow: load items -> show queue -> save safe status move -> write event history.
-const { Op } = require('sequelize');
-const { Order, OrderItem, Product, KitchenEvent, KitchenBillHistory, BusinessDay } = require('../models');
+const { Order, OrderItem, Product, KitchenEvent, BusinessDay } = require('../models');
 const { KITCHEN_STATIONS, stationConfig } = require('../constants/kitchenStations');
 const { getKitchenAction } = require('../services/kitchenWorkflowService');
 
-const { TERMINAL_ITEM_STATUSES, loadKitchenItems, snapshotCompletedOrders } = require('../services/kitchenQueueService');
+const { loadKitchenItems, snapshotCompletedOrders, loadCompletedBills } = require('../services/kitchenQueueService');
 
 // HTTP handler: loads get kitchen config data. It reads req data, uses models/services, and sends JSON with res.
 const getKitchenConfig = async (req, res) => {
@@ -157,14 +156,7 @@ const getHistory = async (req, res) => {
 
 // HTTP handler: loads get completed queue data. It reads req data, uses models/services, and sends JSON with res.
 const getCompletedQueue = async (req, res) => {
-    const terminalOrderIds = await OrderItem.findAll({
-        where: { status: { [Op.in]: TERMINAL_ITEM_STATUSES } },
-        attributes: [[require('sequelize').fn('DISTINCT', require('sequelize').col('orderId')), 'orderId']],
-        raw: true
-    });
-    await snapshotCompletedOrders(terminalOrderIds.map(item => Number(item.orderId)));
-    const records = await KitchenBillHistory.findAll({ order: [['completedAt', 'DESC']] });
-    const tables = records.map(record => record.snapshot);
+    const tables = await loadCompletedBills();
     const items = tables.flatMap(table => table.items || []);
     res.json({ success: true, data: { tables, items } });
 };
