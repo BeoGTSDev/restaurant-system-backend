@@ -62,4 +62,14 @@ const authLimiter = [
     authFailureLimiter(ACCOUNT_FAILURES, req => `${req.ip}:${routeOf(req)}:${accountOf(req)}`)
 ];
 
-module.exports = { apiLimiter, authLimiter };
+// Voucher codes are short, so stop a guest from trying them one after another. A new
+// count starts only when staff open the table again.
+const voucherLimiter = rateLimit({
+    windowMs: AUTH_WINDOW_MS,
+    max: ACCOUNT_FAILURES,
+    message: { success: false, message: 'Too many voucher attempts. Please ask a staff member for help.' },
+    skipSuccessfulRequests: true,
+    keyGenerator: req => `table:${req.customerTable.id}:${req.customerTable.qrSessionVersion}`
+});
+
+module.exports = { apiLimiter, authLimiter, voucherLimiter };

@@ -1,5 +1,5 @@
 // Controller file: receives request data, applies tableController rules, and returns JSON.
-const { Table, Bill, Zone, Order, OperationalTransfer, BusinessDay, ShiftRecord, sequelize } = require('../models');
+const { Table, Bill, Zone, Order, Receipt, PaymentTransaction, OperationalTransfer, BusinessDay, ShiftRecord, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const jwt = require('jsonwebtoken');
 const { generateTableQrCode } = require('../utils/tableQr');
@@ -290,6 +290,12 @@ const deleteTable = async (req, res) => {
         const table = await Table.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
         await assertNoUnresolvedBilling([table.id], transaction);
+        // Deleting a used table would erase its QR payments and blank it on past receipts.
+        for (const history of [Order, Receipt, PaymentTransaction]) {
+            if (await history.count({ where: { tableId: table.id }, transaction })) {
+                throw Object.assign(new Error('This table has past orders or payments, so it cannot be deleted. Rename it instead.'), { status: 409 });
+            }
+        }
         await table.destroy({ transaction });
     });
     res.status(200).json({ success: true, message: 'Table deleted successfully' });

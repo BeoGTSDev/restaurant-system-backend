@@ -1,6 +1,6 @@
 jest.mock('../src/models', () => ({
     Table: { findByPk: jest.fn(), findAll: jest.fn(), update: jest.fn() },
-    Order: { findAll: jest.fn(), update: jest.fn() }, OrderItem: { count: jest.fn() },
+    Order: { findAll: jest.fn(), update: jest.fn(), count: jest.fn(async () => 0) }, Receipt: { count: jest.fn(async () => 0) }, OrderItem: { count: jest.fn() },
     PaymentTransaction: { count: jest.fn(), update: jest.fn() }, ShiftRecord: { findOne: jest.fn(), update: jest.fn() },
     BusinessDay: { findOne: jest.fn(), update: jest.fn() }, Product: { update: jest.fn() },
     OperationalTransfer: { create: jest.fn() }, Zone: {}, User: {},
@@ -68,7 +68,7 @@ beforeEach(() => {
     models.OrderItem.count.mockImplementation(async options => { expect(options.transaction).toBe(state.tx); return state.cancelledContents; });
     models.PaymentTransaction.count.mockImplementation(async options => {
         expect(options.transaction).toBe(state.tx);
-        return state.payments.filter(payment => payment.status === options.where.status && (!options.where.tableId || options.where.tableId.includes(payment.tableId))).length;
+        return state.payments.filter(payment => (!options.where.status || payment.status === options.where.status) && (!options.where.tableId || [].concat(options.where.tableId).includes(payment.tableId))).length;
     });
     models.PaymentTransaction.update.mockImplementation(async (values, options) => {
         expect(options.transaction).toBe(state.tx);
@@ -169,6 +169,15 @@ test('deleting a table cannot erase active BillCheck billing state',async()=>{
 test('empty table deletion retains its legitimate success contract',async()=>{
     const r=await send('delete','/api/tables/7');expect(r.status).toBe(200);
     expect(r.body).toEqual({success:true,message:'Table deleted successfully'});expect(state.tables.has(7)).toBe(false);
+});
+test('a table with past orders, receipts or payments is not deleted',async()=>{
+    for (const [model] of [['Order'],['Receipt']]) {
+        models[model].count.mockResolvedValueOnce(1);
+        expect((await send('delete','/api/tables/7')).status).toBe(409);
+    }
+    state.payments=[{tableId:7,status:'Paid'}];
+    expect((await send('delete','/api/tables/7')).status).toBe(409);
+    expect(state.tables.has(7)).toBe(true);
 });
 test('table edit payload cannot set status or clear an active bill',async()=>{
     state.tables.get(7).status='BillCheck';expect((await send('put','/api/tables/7',{status:'Ready'})).status).toBe(200);expect(state.tables.get(7).status).toBe('BillCheck');

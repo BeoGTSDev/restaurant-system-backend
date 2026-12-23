@@ -3,6 +3,7 @@ const express = require('express');
 const verifyCustomerTableSession = require('../middleware/customerTableSession');
 const { verifyToken } = require('../middleware/authMiddleware');
 const authorize = require('../middleware/authorize');
+const { voucherLimiter } = require('../middleware/rateLimitMiddleware');
 const { requireOpenBusinessDay } = require('../middleware/businessDayMiddleware');
 const {
     createSePayPayment,
@@ -24,6 +25,6 @@ router.get('/sepay/reviews', verifyToken, authorize('cashout'), getPaymentReview
 router.post('/sepay/reviews/:paymentId/resolve', verifyToken, authorize('cashout'), resolvePaymentReview);
 router.get('/sepay/:reference/status', getSePayPaymentStatus);
 router.get('/customer/bill', requireOpenBusinessDay, verifyCustomerTableSession, getCustomerBill);
-router.post('/customer/voucher', requireOpenBusinessDay, verifyCustomerTableSession, applyCustomerVoucher);
+router.post('/customer/voucher', requireOpenBusinessDay, verifyCustomerTableSession, voucherLimiter, applyCustomerVoucher);
 
 module.exports = router;

@@ -17,12 +17,20 @@ const parseCash = (value, label) => {
     return amount;
 };
 
+// Read the open day and hold it, so nothing else can close or change it meanwhile.
+const lockOpenBusinessDay = async (transaction, message, status) => {
+    const businessDay = await BusinessDay.findOne({ where: { status: 'open' }, transaction, lock: transaction.LOCK.UPDATE });
+    if (!businessDay) throw Object.assign(new Error(message), { status });
+    return businessDay;
+};
+
 // HTTP handler: runs the cash summary step. It reads req data, uses models/services, and sends JSON with res.
-const cashSummary = async (businessDay) => {
+const cashSummary = async (businessDay, transaction) => {
     if (!businessDay) return null;
     const movements = await CashMovement.findAll({
         where: { businessDayId: businessDay.id },
-        order: [['createdAt', 'DESC']]
+        order: [['createdAt', 'DESC']],
+        transaction
     });
     const cashIn = movements.filter(m => m.type === 'in').reduce((s, m) => s + Number(m.amount), 0);
     const cashOut = movements.filter(m => m.type === 'out').reduce((s, m) => s + Number(m.amount), 0);
@@ -77,27 +85,21 @@ const updateChargeSettings = async (req, res, next) => {
 };
 
 // HTTP handler: creates or starts start new business day. It reads req data, uses models/services, and sends JSON with res.
-const startNewBusinessDay = async (req, res, next) => {
-    const existing = await BusinessDay.findOne({ where: { status: 'open' } });
-    if (existing) {
-        const err = new Error('A business day is already open');
-        err.status = 409;
-        return next(err);
-    }
-    const [activeOrderCount, openShiftCount] = await Promise.all([
-        Order.count({ where: { status: { [Op.in]: ['Pending', 'Order'] } } }),
-        ShiftRecord.count({ where: { status: 'open' } })
-    ]);
-    if (activeOrderCount || openShiftCount) {
-        const err = new Error(`Cannot open: ${activeOrderCount} active order(s) and ${openShiftCount} open shift(s) remain from the previous day`);
-        err.status = 409;
-        return next(err);
-    }
-
+const startNewBusinessDay = async (req, res) => {
     const openingCash = parseCash(req.body?.openingCash, 'Opening cash');
     const businessDate = req.body?.businessDate || getBusinessDate();
     let businessDay;
     await sequelize.transaction(async (transaction) => {
+        // There is no open day row to lock yet, so requests to start one queue here.
+        await sequelize.query("SELECT pg_advisory_xact_lock(hashtext('start-business-day'))", { transaction });
+        if (await BusinessDay.findOne({ where: { status: 'open' }, transaction })) {
+            throw Object.assign(new Error('A business day is already open'), { status: 409 });
+        }
+        const activeOrderCount = await Order.count({ where: { status: { [Op.in]: ['Pending', 'Order'] } }, transaction });
+        const openShiftCount = await ShiftRecord.count({ where: { status: 'open' }, transaction });
+        if (activeOrderCount || openShiftCount) {
+            throw Object.assign(new Error(`Cannot open: ${activeOrderCount} active order(s) and ${openShiftCount} open shift(s) remain from the previous day`), { status: 409 });
+        }
         await Product.update(
             { status: 'In Stock', remainingQty: null, availabilityDate: null },
             { where: { availabilityDate: { [Op.not]: null }, status: { [Op.ne]: 'Disabled' } }, transaction }
@@ -133,12 +135,6 @@ const startNewBusinessDay = async (req, res, next) => {
 
 // HTTP handler: creates or starts create cash movement. It reads req data, uses models/services, and sends JSON with res.
 const createCashMovement = async (req, res, next) => {
-    const businessDay = await BusinessDay.findOne({ where: { status: 'open' } });
-    if (!businessDay) {
-        const err = new Error('Open the business day first');
-        err.status = 423;
-        return next(err);
-    }
     if (!['in', 'out'].includes(req.body?.type)) {
         const err = new Error('Cash movement type must be in or out');
         err.status = 400;
@@ -150,45 +146,45 @@ const createCashMovement = async (req, res, next) => {
         err.status = 400;
         return next(err);
     }
-    const movement = await CashMovement.create({
-        businessDayId: businessDay.id,
-        type: req.body.type,
-        amount,
-        reason: String(req.body.reason).trim(),
-        createdBy: req.user.id
+    const { movement, summary } = await sequelize.transaction(async transaction => {
+        const businessDay = await lockOpenBusinessDay(transaction, 'Open the business day first', 423);
+        const movement = await CashMovement.create({
+            businessDayId: businessDay.id,
+            type: req.body.type,
+            amount,
+            reason: String(req.body.reason).trim(),
+            createdBy: req.user.id
+        }, { transaction });
+        return { movement, summary: await cashSummary(businessDay, transaction) };
     });
-    res.status(201).json({ success: true, message: 'Cash movement recorded', data: movement, summary: await cashSummary(businessDay) });
+    res.status(201).json({ success: true, message: 'Cash movement recorded', data: movement, summary });
 };
 
 // HTTP handler: removes, closes, or resets close business day. It reads req data, uses models/services, and sends JSON with res.
-const closeBusinessDay = async (req, res, next) => {
-    const businessDay = await BusinessDay.findOne({ where: { status: 'open' } });
-    if (!businessDay) {
-        const err = new Error('No open business day');
-        err.status = 409;
-        return next(err);
-    }
-    const activeOrders = await Order.count({
-        where: { status: { [Op.in]: ['Pending', 'Order'] } }
-    });
-    if (activeOrders) {
-        const err = new Error(`Cannot close: ${activeOrders} active order(s)`);
-        err.status = 409;
-        return next(err);
-    }
+const closeBusinessDay = async (req, res) => {
     const closingCash = parseCash(req.body?.closingCash, 'Closing cash');
-    const summary = await cashSummary(businessDay);
-    businessDay.closingCash = closingCash;
-    businessDay.closingDenominations = req.body?.denominations || null;
-    businessDay.expectedCash = summary.expectedCash;
-    businessDay.difference = closingCash - summary.expectedCash;
-    businessDay.status = 'closed';
-    businessDay.closedAt = new Date();
-    await ShiftRecord.update(
-        { status: 'closed', closedAt: businessDay.closedAt },
-        { where: { businessDayId: businessDay.id, status: 'open' } }
-    );
-    await businessDay.save();
+    const { businessDay, summary } = await sequelize.transaction(async transaction => {
+        // New orders and payments hold the same row, so none can slip in after the check.
+        const businessDay = await lockOpenBusinessDay(transaction, 'No open business day', 409);
+        const activeOrders = await Order.count({
+            where: { status: { [Op.in]: ['Pending', 'Order'] } },
+            transaction
+        });
+        if (activeOrders) throw Object.assign(new Error(`Cannot close: ${activeOrders} active order(s)`), { status: 409 });
+        const summary = await cashSummary(businessDay, transaction);
+        businessDay.closingCash = closingCash;
+        businessDay.closingDenominations = req.body?.denominations || null;
+        businessDay.expectedCash = summary.expectedCash;
+        businessDay.difference = closingCash - summary.expectedCash;
+        businessDay.status = 'closed';
+        businessDay.closedAt = new Date();
+        await ShiftRecord.update(
+            { status: 'closed', closedAt: businessDay.closedAt },
+            { where: { businessDayId: businessDay.id, status: { [Op.in]: ['open', 'break'] } }, transaction }
+        );
+        await businessDay.save({ transaction });
+        return { businessDay, summary };
+    });
     req.io.emit('business_day_closed', { id: businessDay.id });
     res.status(200).json({
         success: true,
