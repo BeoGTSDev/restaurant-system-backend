@@ -1,7 +1,8 @@
 # Local development database
 
 The dedicated PostgreSQL 17 cluster listens on `127.0.0.1:55432` and uses database
-`maison_lucas_sync_local`. The existing Railway `.env` is unchanged.
+`maison_lucas_sync_local`. Railway is retired: `.env` and `.env.local` both point
+to this database.
 Credentials are stored in ignored `.env.local`; do not commit that file.
 
 Start the existing local cluster from PowerShell if it is stopped:
@@ -13,8 +14,11 @@ Start the existing local cluster from PowerShell if it is stopped:
 From the backend directory:
 
 ```powershell
-npm run dev:local
+npm run dev
 ```
+
+`npm run dev` restarts on file changes; `npm run dev:local` starts the same local API
+without watching.
 
 The API listens at http://localhost:5000 and Swagger is at
 http://localhost:5000/api-docs. This launcher verifies the local database identity

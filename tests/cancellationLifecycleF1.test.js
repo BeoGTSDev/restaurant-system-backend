@@ -1,7 +1,7 @@
 jest.mock('../src/models', () => ({
     Table: { findByPk: jest.fn(), findAll: jest.fn(), update: jest.fn() },
     Order: { findAll: jest.fn(), update: jest.fn() }, OrderItem: { count: jest.fn() },
-    PaymentTransaction: { count: jest.fn() }, ShiftRecord: { findOne: jest.fn(), update: jest.fn() },
+    PaymentTransaction: { count: jest.fn(), update: jest.fn() }, ShiftRecord: { findOne: jest.fn(), update: jest.fn() },
     BusinessDay: { findOne: jest.fn(), update: jest.fn() }, Product: { update: jest.fn() },
     OperationalTransfer: { create: jest.fn() }, Zone: {}, User: {},
     sequelize: { transaction: jest.fn(), literal: value => value }
@@ -18,6 +18,7 @@ jest.mock('../src/middleware/authMiddleware', () => ({
     }
 }));
 const express = require('express'), request = require('supertest');
+const { Op } = require('sequelize');
 const models = require('../src/models');
 let state, app;
 const previousEnv = { node: process.env.NODE_ENV, reset: process.env.ENABLE_TEST_RESET };
@@ -68,6 +69,14 @@ beforeEach(() => {
     models.PaymentTransaction.count.mockImplementation(async options => {
         expect(options.transaction).toBe(state.tx);
         return state.payments.filter(payment => payment.status === options.where.status && (!options.where.tableId || options.where.tableId.includes(payment.tableId))).length;
+    });
+    models.PaymentTransaction.update.mockImplementation(async (values, options) => {
+        expect(options.transaction).toBe(state.tx);
+        expect(options.where.status).toBe('Pending');
+        const cutoff = options.where.expiresAt[Op.lt];
+        const due = state.payments.filter(payment => payment.status === 'Pending' && payment.expiresAt < cutoff);
+        due.forEach(payment => Object.assign(payment, values));
+        return [due.length];
     });
     for (const [model, name] of [[models.ShiftRecord,'shift'],[models.BusinessDay,'day'],[models.Table,'tables'],[models.Product,'product'],[models.Order,'order']]) {
         model.update.mockImplementation(async (_values, options) => {
@@ -123,8 +132,19 @@ test('clean rejects pending payment even after all parent orders are Paid',async
     state.tables.get(7).status='CustomerPaid';state.orders=[{id:10,tableId:7,status:'Paid'}];state.payments=[{tableId:7,status:'Pending'}];
     expect((await send('put','/api/tables/7/clean')).status).toBe(409);unchanged();
 });
-test('expired-at-time but still Pending payment is not silently settled by cleaning',async()=>{
-    state.payments=[{tableId:7,status:'Pending',expiresAt:new Date(0)}];expect((await send('put','/api/tables/7/clean')).status).toBe(409);unchanged();
+test('a payment request past its expiry is recorded as Expired and stops holding the table',async()=>{
+    state.payments=[{tableId:7,status:'Pending',expiresAt:new Date(0)}];expect((await send('put','/api/tables/7/clean')).status).toBe(200);
+    expect(state.payments[0]).toMatchObject({status:'Expired',failureReason:'Payment request expired'});
+});
+test('cleaning closes an open order that holds only cancelled items',async()=>{
+    state.orders=[{id:10,tableId:7,status:'Pending'}];
+    models.OrderItem.count.mockImplementation(async options=>options.where.status?0:2);
+    models.Order.update.mockImplementation(async(values,options)=>{Object.assign(state.orders.find(order=>order.id===options.where.id),values);return [1];});
+    expect((await send('put','/api/tables/7/clean')).status).toBe(200);expect(state.orders[0]).toMatchObject({status:'Cancelled',totalPrice:0});
+});
+test('cleaning never closes an open order that still has a live item',async()=>{
+    state.orders=[{id:10,tableId:7,status:'Pending'}];models.OrderItem.count.mockResolvedValue(1);
+    expect((await send('put','/api/tables/7/clean')).status).toBe(409);unchanged();
 });
 test('clean rejects inconsistent Cancelled order contents',async()=>{
     state.orders=[{id:10,tableId:7,status:'Cancelled'}];state.cancelledContents=1;expect((await send('put','/api/tables/7/clean')).status).toBe(409);unchanged();

@@ -68,14 +68,13 @@ async function cancelItems(req, itemIds) {
                     || !CANCELLABLE.has(item.status) || item.cancelledAt != null || item.servedAt != null
                     || item.previousStatus === 'Served') deny(409, 'Order item cannot be cancelled in its current state');
             }
-            // A1 is approved, but current source cannot prove complete historical
-            // Served/BillCheck/Paid eligibility. Stop before writes at its
-            // compatibility gate instead of inventing historical evidence.
+            // An order whose last live item is cancelled is closed with it. Leaving it
+            // Pending would block the table and the business day with nothing to pay.
             for (const order of orders) {
                 const remaining = await OrderItem.count({
                     where: { orderId: order.id, status: { [Op.ne]: 'Cancelled' }, id: { [Op.notIn]: ids } }, transaction
                 });
-                if (!remaining) deny(409, 'Final-item cancellation is blocked pending verified order-history and billing compatibility');
+                if (!remaining) order.status = 'Cancelled';
             }
             const now = new Date();
             for (const item of items) {

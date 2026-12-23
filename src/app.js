@@ -20,9 +20,6 @@ app.use(helmet());
 // Request logging
 app.use(requestLogger);
 
-// Rate limiting
-app.use(apiLimiter);
-
 // Swagger API Documentation
 if (process.env.NODE_ENV !== 'production') swaggerSetup(app);
 
@@ -37,6 +34,10 @@ app.use(cors({
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'auth-token', 'x-table-session', 'x-payment-token', 'Idempotency-Key']
 }));
+
+// Rate limiting runs after CORS: a 429 without CORS headers looks like a network
+// failure to the POS, which would then switch to its offline queue.
+app.use(apiLimiter);
 
 // Body parser MUST come before routes
 app.use(express.json({

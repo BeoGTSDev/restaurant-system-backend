@@ -197,6 +197,10 @@ const handleSePayWebhook = async (req, res) => {
     await sequelize.transaction(async transaction => {
         const duplicate = await PaymentTransaction.findOne({ where: { providerTransactionId }, transaction });
         if (duplicate) return;
+        // Lock the table first, like counter payment does, so the two cannot deadlock.
+        const target = await PaymentTransaction.findOne({ where: { reference }, attributes: ['tableId'], transaction });
+        if (!target) return;
+        await Table.findByPk(target.tableId, { transaction, lock: transaction.LOCK.UPDATE });
         const payment = await PaymentTransaction.findOne({
             where: { reference },
             transaction,

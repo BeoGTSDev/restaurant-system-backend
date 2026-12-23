@@ -2,7 +2,7 @@
 // Order flow: route input -> table/stock checks -> saved orders/items -> JSON and live event.
 const { Op } = require('sequelize');
 const crypto = require('crypto');
-const { Order, OrderItem, Product, Category, ProductIngredient, Ingredient, InventoryMovement, Table, BusinessDay, CashMovement, ShiftRecord, Voucher, Receipt, ReceiptItem, sequelize } = require('../models');
+const { Order, OrderItem, Product, Category, ProductIngredient, Ingredient, InventoryMovement, Table, BusinessDay, CashMovement, ShiftRecord, Voucher, Receipt, ReceiptItem, PaymentTransaction, sequelize } = require('../models');
 const { resetExpiredDailyAvailability } = require('../utils/productAvailability');
 const { calculateVoucher, normalizeCode } = require('../services/voucherService');
 const { calculateBillTotals, calculateCashSettlement } = require('../services/billingService');
@@ -384,6 +384,11 @@ const payBillByTable = async (req, res, next) => {
         table.qrSessionVersion = Number(table.qrSessionVersion || 0) + 1;
         table.qrSessionOpenedAt = null;
         await table.save({ transaction });
+        // The bill is settled here, so a QR still on screen must stop holding the table.
+        await PaymentTransaction.update(
+            { status: 'Expired', failureReason: `Bill settled at the counter (${paymentMethod})` },
+            { where: { tableId: table.id, status: 'Pending' }, transaction }
+        );
         if (isCash) {
             businessDay.cashSales = Number(businessDay.cashSales || 0) + totalBill;
             await businessDay.save({ transaction });
