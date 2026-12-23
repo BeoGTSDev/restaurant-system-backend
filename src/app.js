@@ -11,6 +11,7 @@ const errorHandler = require('./middleware/errorHandler');
 const { apiLimiter } = require('./middleware/rateLimitMiddleware');
 const swaggerSetup = require('./config/swagger');
 const { originAllowed } = require('./config/cors');
+const { UPLOADS_DIR } = require('./config/uploads');
 const registerRoutes = require('./routes/index');
 const app = express();
 
@@ -22,6 +23,12 @@ app.use(requestLogger);
 
 // Swagger API Documentation
 if (process.env.NODE_ENV !== 'production') swaggerSetup(app);
+
+// Menu images are public and shown by the POS and the guest site on other origins.
+app.use('/uploads', express.static(UPLOADS_DIR, {
+    index: false,
+    setHeaders: res => res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+}));
 
 app.use((req, res, next) => {
     req.io = app.locals.io;

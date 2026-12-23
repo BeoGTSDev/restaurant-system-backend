@@ -23,7 +23,12 @@ function containsCredential(value) {
     return Object.entries(value).some(([key, child]) => SENSITIVE_FIELD.test(key) || containsCredential(child));
 }
 
-const conflict = (res, message) => res.status(409).json({ success: false, message });
+// `code` tells the POS offline queue whether to wait, set the action aside, or check it by hand.
+const conflict = (res, message, code) => res.status(409).json({ success: false, message, ...(code ? { code } : {}) });
+const unfinishedCode = record => {
+    if (!record.completed) return 'IDEMPOTENCY_PENDING';
+    return record.statusCode >= 400 && record.statusCode < 500 ? 'IDEMPOTENCY_REFUSED' : 'IDEMPOTENCY_UNKNOWN';
+};
 
 // Explicit staff business routes only, AFTER verifyToken and authorize.
 // No auth/session/user/role/payment-provider endpoint registers this middleware.
@@ -52,10 +57,10 @@ module.exports = async function idempotency(req, res, next) {
                 return conflict(res, 'Idempotency-Key does not match this request');
             }
             if (!Number.isFinite(envelope.expiresAt) || Date.now() >= envelope.expiresAt) {
-                return conflict(res, 'Idempotency replay expired; reconcile the original operation');
+                return conflict(res, 'Idempotency replay expired; reconcile the original operation', 'IDEMPOTENCY_UNKNOWN');
             }
             if (!existing.completed || envelope.state !== 'complete') {
-                return conflict(res, 'Operation pending or not replayable; reconcile before retrying');
+                return conflict(res, 'Operation pending or not replayable; reconcile before retrying', unfinishedCode(existing));
             }
             if (!Number.isInteger(existing.statusCode) || existing.statusCode < 200 || existing.statusCode >= 300
                 || containsCredential(envelope.body)) {
@@ -103,7 +108,7 @@ module.exports = async function idempotency(req, res, next) {
         next();
     } catch (error) {
         if (error instanceof UniqueConstraintError) {
-            return conflict(res, 'Operation is already being processed; retry the same request later');
+            return conflict(res, 'Operation is already being processed; retry the same request later', 'IDEMPOTENCY_PENDING');
         }
         next(error);
     }

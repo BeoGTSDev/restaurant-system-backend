@@ -6,6 +6,7 @@ const { Order, OrderItem, Product, Category, ProductIngredient, Ingredient, Inve
 const { resetExpiredDailyAvailability } = require('../utils/productAvailability');
 const { calculateVoucher, normalizeCode } = require('../services/voucherService');
 const { calculateBillTotals, calculateCashSettlement } = require('../services/billingService');
+const { resolveBillDiscount } = require('../services/billDiscountService');
 
 // HTTP handler: creates or starts create order. It reads req data, uses models/services, and sends JSON with res.
 const createOrder = async (req, res, next) => {
@@ -244,23 +245,9 @@ const getCustomerOrder = async (req, res, next) => {
 };
 
 // HTTP handler: changes and saves set bill adjustments. It reads req data, uses models/services, and sends JSON with res.
-const setBillAdjustments = async (req, res, next) => {
+const setBillAdjustments = async (req, res) => {
     const tableId = Number(req.params.tableId);
     const voucherCode = normalizeCode(req.body?.voucherCode) || null;
-    const billDiscountPercent = Number(req.body?.billDiscountPercent || 0);
-    const billDiscountReason = String(req.body?.billDiscountReason || '').trim();
-    const allowedBillDiscounts = [0, 5, 10, 15, 20];
-    const allowedDiscountReasons = ['Guest complaint', 'Service recovery', 'Quality issue', 'Manager courtesy'];
-
-    if (!allowedBillDiscounts.includes(billDiscountPercent)) {
-        return next(Object.assign(new Error('Invalid bill discount percentage.'), { status: 400 }));
-    }
-    if (billDiscountPercent > 0 && req.user.role !== 'Admin' && !req.user.permissions.includes('approve_bill_discount')) {
-        return next(Object.assign(new Error('Bill discount requires manager approval permission.'), { status: 403 }));
-    }
-    if (billDiscountPercent > 0 && !allowedDiscountReasons.includes(billDiscountReason)) {
-        return next(Object.assign(new Error('Select an approved bill discount reason.'), { status: 400 }));
-    }
 
     await sequelize.transaction(async transaction => {
         const table = await Table.findByPk(tableId, { transaction, lock: transaction.LOCK.UPDATE });
@@ -268,6 +255,7 @@ const setBillAdjustments = async (req, res, next) => {
         if (table.status === 'CustomerPaid') {
             throw Object.assign(new Error('This bill has already been paid.'), { status: 409 });
         }
+        const discount = resolveBillDiscount({ table, body: req.body, user: req.user });
         if (voucherCode) {
             const orders = await Order.findAll({
                 where: { tableId, status: { [Op.in]: ['Pending', 'Order'] } },
@@ -287,9 +275,9 @@ const setBillAdjustments = async (req, res, next) => {
             });
         }
         table.billVoucherCode = voucherCode;
-        table.billDiscountPercent = billDiscountPercent;
-        table.billDiscountReason = billDiscountPercent ? billDiscountReason : null;
-        table.billDiscountApprovedBy = billDiscountPercent ? req.user.id : null;
+        table.billDiscountPercent = discount.percent;
+        table.billDiscountReason = discount.reason;
+        table.billDiscountApprovedBy = discount.approvedBy;
         await table.save({ transaction });
     });
 
@@ -301,24 +289,16 @@ const payBillByTable = async (req, res, next) => {
     const { tableId } = req.params;
     const paymentMethod = String(req.body?.paymentMethod || 'Cash').trim();
     const cashReceived = Number(req.body?.cashReceived || 0);
-    const billDiscountPercent = Number(req.body?.billDiscountPercent || 0);
-    const billDiscountReason = String(req.body?.billDiscountReason || '').trim();
     const allowedMethods = ['Cash', 'Card', 'Bank Transfer', 'Other'];
-    const allowedBillDiscounts = [0, 5, 10, 15, 20];
-    const allowedDiscountReasons = ['Guest complaint', 'Service recovery', 'Quality issue', 'Manager courtesy'];
     if (!allowedMethods.includes(paymentMethod)) return next(Object.assign(new Error('Invalid payment method.'), { status: 400 }));
-    if (!allowedBillDiscounts.includes(billDiscountPercent)) return next(Object.assign(new Error('Invalid bill discount percentage.'), { status: 400 }));
-    if (billDiscountPercent > 0 && req.user.role !== 'Admin' && !req.user.permissions.includes('approve_bill_discount')) {
-        return next(Object.assign(new Error('Bill discount requires manager approval permission.'), { status: 403 }));
-    }
-    if (billDiscountPercent > 0 && !allowedDiscountReasons.includes(billDiscountReason)) {
-        return next(Object.assign(new Error('Select an approved bill discount reason.'), { status: 400 }));
-    }
 
     let paymentResult;
     await sequelize.transaction(async transaction => {
         const table = await Table.findByPk(tableId, { transaction, lock: transaction.LOCK.UPDATE });
         if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        // A discount approved on the table can be settled by any cashier.
+        const { percent: billDiscountPercent, reason: billDiscountReason } = resolveBillDiscount({ table, body: req.body, user: req.user });
+        const voucherCode = req.body?.voucherCode === undefined ? table.billVoucherCode : req.body.voucherCode;
         const businessDay = await BusinessDay.findOne({ where: { status: 'open' }, transaction, lock: transaction.LOCK.UPDATE });
         if (!businessDay) throw Object.assign(new Error('POS is closed. Open the business day before taking payment.'), { status: 423 });
         const orders = await Order.findAll({
@@ -337,7 +317,7 @@ const payBillByTable = async (req, res, next) => {
         if (!items.length) throw Object.assign(new Error('The bill has no payable items.'), { status: 409 });
 
         const voucherResult = await calculateVoucher({
-            code: req.body?.voucherCode,
+            code: voucherCode,
             items,
             transaction,
             lock: true
@@ -414,7 +394,7 @@ const payBillByTable = async (req, res, next) => {
             voucherCode: voucherResult.voucher?.code || null,
             billDiscountPercent,
             billDiscountAmount,
-            billDiscountReason: billDiscountPercent ? billDiscountReason : null,
+            billDiscountReason,
             foodVatAmount,
             alcoholVatAmount,
             serviceChargeAmount,
@@ -445,12 +425,12 @@ const payBillByTable = async (req, res, next) => {
             voucherDiscountAmount: voucherResult.discountAmount,
             billDiscountPercent,
             billDiscountAmount,
-            billDiscountReason: billDiscountPercent ? billDiscountReason : null,
+            billDiscountReason,
             foodVatAmount,
             alcoholVatAmount,
             serviceChargeAmount,
             serviceChargeName: serviceChargeAmount ? businessDay.serviceChargeName : null,
-            voucherCode: normalizeCode(req.body?.voucherCode) || null,
+            voucherCode: voucherResult.voucher?.code || null,
             changeDue: isCash ? changeDue : 0,
             ordersCount: orders.length,
             tableName: table.name
@@ -476,6 +456,30 @@ const payBillByTable = async (req, res, next) => {
         ...paymentResult,
         paymentMethod
     });
+};
+
+// HTTP handler: reopens a locked bill so staff can change items or discounts. It expires unpaid QR requests and sends JSON with res.
+const unlockBillByTable = async (req, res) => {
+    const tableId = Number(req.params.tableId);
+    await sequelize.transaction(async transaction => {
+        const table = await Table.findByPk(tableId, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!table) throw Object.assign(new Error('Table not found'), { status: 404 });
+        if (table.status === 'CustomerPaid') {
+            throw Object.assign(new Error('This bill has already been paid.'), { status: 409 });
+        }
+        if (table.status !== 'BillCheck') {
+            throw Object.assign(new Error('This bill is not locked.'), { status: 409 });
+        }
+        // Money that still arrives for these requests goes to the payment review list.
+        await PaymentTransaction.update(
+            { status: 'Expired', failureReason: 'Bill unlocked by staff' },
+            { where: { tableId, status: 'Pending' }, transaction }
+        );
+        table.status = 'Order';
+        await table.save({ transaction });
+    });
+    req.io.emit('table_status_update', { tableId, status: 'Order' });
+    res.json({ success: true, message: 'Bill unlocked', tableId });
 };
 
 // HTTP handler: checks check bill by table and returns a safe yes/no result. It reads req data, uses models/services, and sends JSON with res.
@@ -621,6 +625,7 @@ module.exports = {
     payBillByTable,
     checkBillByTable,
     setBillAdjustments,
+    unlockBillByTable,
     updateOrderItemStatus,
     cancelOrderItem
 };

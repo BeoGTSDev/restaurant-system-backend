@@ -1,5 +1,6 @@
 // Controller file: receives request data, applies productController rules, and returns JSON.
-const { Product, Category, ProductIngredient, Ingredient } = require('../models/index');
+const { Product, Category, ProductIngredient, Ingredient, OrderItem, sequelize } = require('../models/index');
+const { publicImagePath } = require('../config/uploads');
 const { getBusinessDate, resetExpiredDailyAvailability } = require('../utils/productAvailability');
 const { availabilityValues: buildAvailabilityValues } = require('../services/availabilityService');
 // HTTP handler: runs the availability values step. It reads req data, uses models/services, and sends JSON with res.
@@ -16,7 +17,7 @@ const createProduct = async (req, res, next) => {
         return next(err);
     }
     
-    const imageUrl = req.file ? req.file.path : null;
+    const imageUrl = req.file ? publicImagePath(req.file.filename) : null;
 
     const category = await Category.findByPk(categoryId);
     if (!category) {
@@ -189,7 +190,7 @@ const updateProduct = async (req, res, next) => {
         product.remainingQty = availability.remainingQty;
         product.availabilityDate = availability.availabilityDate;
     }
-    if (req.file) product.imageUrl = req.file.path;
+    if (req.file) product.imageUrl = publicImagePath(req.file.filename);
 
     await product.save();
 
@@ -213,21 +214,25 @@ const updateProductAvailability = async (req, res, next) => {
 };
 
 // HTTP handler: removes, closes, or resets delete product. It reads req data, uses models/services, and sends JSON with res.
-const deleteProduct = async (req, res, next) => {
-    const { id } = req.params;
-
-    const product = await Product.findByPk(id);
-    if (!product) {
-        const err = new Error('Product not found');
-        err.status = 404;
-        return next(err);
-    }
-
-    await product.destroy();
+const deleteProduct = async (req, res) => {
+    const archived = await sequelize.transaction(async transaction => {
+        const product = await Product.findByPk(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!product) throw Object.assign(new Error('Product not found'), { status: 404 });
+        // Deleting a sold product would blank it on past orders, so hide it instead.
+        if (await OrderItem.count({ where: { productId: product.id }, transaction })) {
+            await product.update(availabilityValues('Disabled'), { transaction });
+            return true;
+        }
+        await product.destroy({ transaction });
+        return false;
+    });
 
     res.status(200).json({
         success: true,
-        message: 'Product deleted successfully'
+        archived,
+        message: archived
+            ? 'This product has past orders, so it was hidden from the menu instead of deleted'
+            : 'Product deleted successfully'
     });
 };
 

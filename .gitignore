@@ -7,3 +7,4 @@ coverage/
 frontend/.electron-user-data/
 backend/src/utils/migrations/*.js
 .continue
+uploads/

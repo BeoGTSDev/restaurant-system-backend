@@ -10,7 +10,9 @@ const {
     getCustomerBill,
     applyCustomerVoucher,
     getSePayPaymentStatus,
-    handleSePayWebhook
+    handleSePayWebhook,
+    getPaymentReviews,
+    resolvePaymentReview
 } = require('../controllers/paymentController');
 
 const router = express.Router();
@@ -18,6 +20,8 @@ const router = express.Router();
 router.post('/sepay/webhook', handleSePayWebhook);
 router.post('/sepay/create', requireOpenBusinessDay, verifyCustomerTableSession, createSePayPayment);
 router.post('/sepay/pos/create', verifyToken, authorize('cashout'), requireOpenBusinessDay, createPosSePayPayment);
+router.get('/sepay/reviews', verifyToken, authorize('cashout'), getPaymentReviews);
+router.post('/sepay/reviews/:paymentId/resolve', verifyToken, authorize('cashout'), resolvePaymentReview);
 router.get('/sepay/:reference/status', getSePayPaymentStatus);
 router.get('/customer/bill', requireOpenBusinessDay, verifyCustomerTableSession, getCustomerBill);
 router.post('/customer/voucher', requireOpenBusinessDay, verifyCustomerTableSession, applyCustomerVoucher);

@@ -18,6 +18,7 @@ const { verifyWebhookSignature } = require('../services/webhookSecurityService')
 const sha256 = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 
 const { loadBill } = require('../services/paymentBillService');
+const { reviewsOf, addReview, listOpenReviews, resolveReview } = require('../services/paymentReviewService');
 
 // HTTP handler: creates or starts create reference. It reads req data, uses models/services, and sends JSON with res.
 const createReference = async transaction => {
@@ -189,14 +190,20 @@ const handleSePayWebhook = async (req, res) => {
     const providerTransactionId = String(payload.id || payload.referenceCode || '').trim();
     const reference = String(payload.code || '').trim().toUpperCase();
 
-    if (!providerTransactionId || !reference || payload.transferType !== 'in') {
+    if (!providerTransactionId || payload.transferType !== 'in') {
         return res.status(200).json({ success: true });
     }
 
     let event = null;
+    let matched = false;
+    let review = null;
     await sequelize.transaction(async transaction => {
         const duplicate = await PaymentTransaction.findOne({ where: { providerTransactionId }, transaction });
-        if (duplicate) return;
+        if (duplicate) {
+            matched = true;
+            return;
+        }
+        if (!reference) return;
         // Lock the table first, like counter payment does, so the two cannot deadlock.
         const target = await PaymentTransaction.findOne({ where: { reference }, attributes: ['tableId'], transaction });
         if (!target) return;
@@ -206,41 +213,56 @@ const handleSePayWebhook = async (req, res) => {
             transaction,
             lock: transaction.LOCK.UPDATE
         });
-        if (!payment || payment.status === 'Paid') return;
+        matched = true;
+        // The provider retries callbacks, so the same transfer is recorded once.
+        if (reviewsOf(payment).some(item => item.transferId === providerTransactionId)) return;
 
-        payment.providerTransactionId = providerTransactionId;
-        payment.rawCallback = payload;
-        if (payment.status !== 'Pending') {
+        // Real money arrived but cannot settle the bill: keep it for staff to check.
+        const sendToReview = async (reason, status) => {
+            addReview(payment, { transferId: providerTransactionId, payload, reason });
+            payment.providerTransactionId ||= providerTransactionId;
+            if (status) {
+                payment.status = status;
+                payment.failureReason = reason;
+            }
             await payment.save({ transaction });
+            review = { tableId: payment.tableId, reference, reason };
+        };
+        if (payment.status === 'Paid') {
+            await sendToReview('Second transfer for a bill that is already paid');
+            return;
+        }
+        if (payment.status !== 'Pending') {
+            await sendToReview(payment.failureReason || 'Payment request was no longer active');
             return;
         }
         const configuredAccount = String(process.env.SEPAY_ACCOUNT_NUMBER || '').replace(/\s/g, '');
         const callbackAccount = String(payload.accountNumber || '').replace(/\s/g, '');
         if (configuredAccount && configuredAccount !== callbackAccount) {
-            payment.status = 'Failed';
-            payment.failureReason = 'Receiving account mismatch';
-            await payment.save({ transaction });
+            await sendToReview('Receiving account mismatch', 'Failed');
             return;
         }
         if (Math.round(Number(payload.transferAmount)) !== Math.round(Number(payment.amount))) {
-            payment.status = 'Failed';
-            payment.failureReason = 'Transferred amount does not match the bill';
-            await payment.save({ transaction });
+            await sendToReview('Transferred amount does not match the bill', 'Failed');
             return;
         }
         if (new Date(payment.expiresAt).getTime() < Date.now()) {
-            payment.status = 'Expired';
-            payment.failureReason = 'Payment arrived after expiry';
-            await payment.save({ transaction });
+            await sendToReview('Payment arrived after expiry', 'Expired');
             return;
         }
 
         const table = await Table.findByPk(payment.tableId, { transaction, lock: transaction.LOCK.UPDATE });
-        const bill = await loadBill(payment.tableId, transaction, true);
+        let bill;
+        try {
+            bill = await loadBill(payment.tableId, transaction, true);
+        } catch (error) {
+            // Business refusals (closed day, no open bill, used voucher) must not lose the money.
+            if (!error.status || error.status >= 500) throw error;
+            await sendToReview(error.message, 'Failed');
+            return;
+        }
         if (bill.businessDay.id !== payment.businessDayId || bill.snapshot.fingerprint !== payment.billSnapshot.fingerprint) {
-            payment.status = 'Failed';
-            payment.failureReason = 'Bill changed after the payment request was created';
-            await payment.save({ transaction });
+            await sendToReview('Bill changed after the payment request was created', 'Failed');
             return;
         }
 
@@ -300,6 +322,8 @@ const handleSePayWebhook = async (req, res) => {
             note: item.note
         })), { transaction });
 
+        payment.providerTransactionId = providerTransactionId;
+        payment.rawCallback = payload;
         payment.status = 'Paid';
         payment.receiptId = receipt.id;
         payment.paidAt = new Date();
@@ -319,7 +343,34 @@ const handleSePayWebhook = async (req, res) => {
         req.io.emit('payment_completed', event);
         req.io.emit('table_status_update', { tableId: event.tableId, status: 'CustomerPaid' });
     }
+    if (review) {
+        console.warn(`[SePay] Transfer needs review: ${review.reference} (${review.reason})`);
+        req.io.emit('payment_review_required', review);
+    } else if (!matched) {
+        // Unrelated transfers on the same bank account also end up here.
+        console.warn(`[SePay] Incoming transfer ${providerTransactionId} has no matching payment request`);
+    }
     return res.status(200).json({ success: true });
+};
+
+// HTTP handler: loads transfers that arrived without settling a bill and sends JSON with res.
+const getPaymentReviews = async (_req, res) => {
+    res.json({ success: true, data: await listOpenReviews() });
+};
+
+// HTTP handler: marks one unmatched transfer as handled. It reads req data and sends JSON with res.
+const resolvePaymentReview = async (req, res) => {
+    const paymentId = Number(req.params.paymentId);
+    const transferId = String(req.body?.transferId || '').trim();
+    const note = String(req.body?.note || '').trim();
+    if (!Number.isSafeInteger(paymentId) || paymentId <= 0 || !transferId) {
+        throw Object.assign(new Error('A valid payment review is required.'), { status: 400 });
+    }
+    if (note.length < 3 || note.length > 255) {
+        throw Object.assign(new Error('Write what was done with this transfer (3 to 255 characters).'), { status: 400 });
+    }
+    await resolveReview({ paymentId, transferId, note, userId: req.user.id });
+    res.json({ success: true, message: 'Payment review closed.' });
 };
 
 module.exports = {
@@ -328,5 +379,7 @@ module.exports = {
     getCustomerBill,
     applyCustomerVoucher,
     getSePayPaymentStatus,
-    handleSePayWebhook
+    handleSePayWebhook,
+    getPaymentReviews,
+    resolvePaymentReview
 };
